@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Day-1 security baseline for a single AWS account, v1.1 - turns on the eight default-on security settings in one deployment
+Description: Day-1 security baseline for a single AWS account, v1.2 - turns on the eight default-on security settings in one deployment
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -15,7 +15,7 @@ Metadata:
       - Label: {default: 'AWS WAF (for accounts with a public web entry point)'}
         Parameters: [WafScope, WafMode, WafRateLimit, WafPhpRules, WafResourceArn]
       - Label: {default: 'Amazon Bedrock (for accounts that call Bedrock)'}
-        Parameters: [EnableGuardDutyAiProtection, BedrockAllowedCidrs, BedrockAllowedVpcEndpoints, BedrockAttachRoles, BedrockAttachUsers]
+        Parameters: [EnableGuardDutyAiProtection, BedrockAllowedCidrs, BedrockAllowedVpcEndpoints, BedrockAttachRoles, BedrockAttachGroups]
       - Label: {default: Other}
         Parameters: [ReapplyToken]
     ParameterLabels:
@@ -35,7 +35,7 @@ Metadata:
       BedrockAllowedCidrs: {default: Source IP ranges allowed to call Bedrock}
       BedrockAllowedVpcEndpoints: {default: VPC endpoints allowed to call Bedrock}
       BedrockAttachRoles: {default: IAM roles to attach the restriction to}
-      BedrockAttachUsers: {default: IAM users to attach the restriction to}
+      BedrockAttachGroups: {default: IAM groups to attach the restriction to}
       ReapplyToken: {default: Re-apply token}
 
 Parameters:
@@ -114,10 +114,10 @@ Parameters:
     Type: CommaDelimitedList
     Default: ''
     Description: 'Names of the IAM roles that call Bedrock, comma-separated. The restriction policy is attached to them.'
-  BedrockAttachUsers:
+  BedrockAttachGroups:
     Type: CommaDelimitedList
     Default: ''
-    Description: 'Names of the IAM users that call Bedrock, comma-separated. The restriction policy is attached to them.'
+    Description: 'Names of the IAM groups whose users call Bedrock, comma-separated. The restriction policy is attached to the groups.'
   ReapplyToken:
     Type: String
     Default: '1'
@@ -140,7 +140,7 @@ Conditions:
   HasVpce: !Not [!Equals [!Join ['', !Ref BedrockAllowedVpcEndpoints], '']]
   UseBedrock: !Or [!Condition HasCidrs, !Condition HasVpce]
   HasBedrockRoles: !Not [!Equals [!Join ['', !Ref BedrockAttachRoles], '']]
-  HasBedrockUsers: !Not [!Equals [!Join ['', !Ref BedrockAttachUsers], '']]
+  HasBedrockGroups: !Not [!Equals [!Join ['', !Ref BedrockAttachGroups], '']]
 
 Resources:
   # ---------- Encryption key: CloudTrail log files, the alert topic, the baseline function log ----------
@@ -467,7 +467,7 @@ Resources:
     Properties:
       Description: Allows Amazon Bedrock model invocation only from the listed source IP ranges or VPC endpoints
       Roles: !If [HasBedrockRoles, !Ref BedrockAttachRoles, !Ref AWS::NoValue]
-      Users: !If [HasBedrockUsers, !Ref BedrockAttachUsers, !Ref AWS::NoValue]
+      Groups: !If [HasBedrockGroups, !Ref BedrockAttachGroups, !Ref AWS::NoValue]
       PolicyDocument:
         Version: '2012-10-17'
         Statement:

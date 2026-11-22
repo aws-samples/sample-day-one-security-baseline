@@ -97,12 +97,12 @@ bash verify-baseline.sh ap-southeast-1      # 参数为主区域
 | `BedrockAllowedCidrs` | 空 | 允许调用 Bedrock 模型的出口公网 IP 段，逗号分隔 |
 | `BedrockAllowedVpcEndpoints` | 空 | 允许调用 Bedrock 模型的 VPC 终端节点 ID，逗号分隔 |
 | `BedrockAttachRoles` | 空 | 附加限制策略的 IAM 角色名称，逗号分隔 |
-| `BedrockAttachUsers` | 空 | 附加限制策略的 IAM 用户名称，逗号分隔 |
+| `BedrockAttachGroups` | 空 | 附加限制策略的 IAM 用户组名称，逗号分隔；策略对组内的 IAM 用户生效 |
 | `ReapplyToken` | `1` | 更新堆栈时改为任意新值，在全部区域重新执行一次检查 |
 
 Web ACL 包含：单 IP 速率规则、`AWSManagedRulesAmazonIpReputationList`、`AWSManagedRulesKnownBadInputsRuleSet`、`AWSManagedRulesCommonRuleSet`，以及可选的 `AWSManagedRulesPHPRuleSet`。
 
-`BedrockAllowedCidrs` 或 `BedrockAllowedVpcEndpoints` 不为空时创建 Bedrock 限制策略。策略拒绝来源不在所列 IP 段或 VPC 终端节点内的 `bedrock:InvokeModel*`（涵盖 `InvokeModel` 与 `InvokeModelWithResponseStream`）；AWS 服务代为发起的调用不受限制。策略只对其附加到的角色与用户生效。
+`BedrockAllowedCidrs` 或 `BedrockAllowedVpcEndpoints` 不为空时创建 Bedrock 限制策略。策略拒绝来源不在所列 IP 段或 VPC 终端节点内的 `bedrock:InvokeModel*`（涵盖 `InvokeModel` 与 `InvokeModelWithResponseStream`）；AWS 服务代为发起的调用不受限制。策略只对其附加到的角色、以及所附加用户组内的 IAM 用户生效。模板不把策略直接附加到 IAM 用户；请把调用 Bedrock 的用户放入用户组。
 
 堆栈输出：`BaselineSummary`、`BaselineWarnings`、`RegionsCovered`、`AlertTopicArn`、`LogBucketName`、`KmsKeyArn`，以及适用时的 `WebAclArn`、`BedrockPolicyArn`。
 
@@ -201,7 +201,7 @@ aws ec2 modify-instance-metadata-defaults --region <region> --http-tokens no-pre
 - **IAM Identity Center 与 root 用户 MFA 需手工完成。** 用于 AWS 账号访问的 IAM Identity Center 需在组织的管理账号中开启，或由委派管理员账号管理。账号属于他人管理的组织时（例如由代付方持有管理账号），需先与管理账号的持有方确认。
 - 未启用的**可选区域**不会被处理。启用新区域后，以新的 `ReapplyToken` 更新堆栈。
 - **AWS 中国区域与 AWS GovCloud (US)** 未经测试。
-- **未在真实部署中验证的路径**：将 Bedrock 策略附加到 IAM 用户（`BedrockAttachUsers`）；通过堆栈设置 `EnableGuardDutyAiProtection=true`（函数曾直接对检测器执行）；在从未打开过 Cost Explorer 的全新账号中部署；通过控制台创建堆栈。`aws guardduty delete-detector` 已执行，但在测试账号中被组织策略拒绝。未观察到真实的费用异常告警经加密主题送达；服务返回的订阅状态为已确认。
+- **未在真实部署中验证的路径**：已附加策略的用户组内的 IAM 用户发起 Bedrock 调用（测试账号没有 IAM 用户；策略附加到用户组已检查，同一份策略文档已用角色测试）；在从未打开过 Cost Explorer 的全新账号中部署；通过控制台创建堆栈。`aws guardduty delete-detector` 已执行，但在测试账号中被组织策略拒绝。未观察到真实的费用异常告警经加密主题送达；服务返回的订阅状态为已确认。
 - 主区域以外的区域出现问题（例如组织策略在该区域拒绝某项操作）不会导致堆栈失败，问题记录在 `BaselineWarnings` 中。
 
 ## 故障处理
@@ -223,7 +223,9 @@ aws ec2 modify-instance-metadata-defaults --region <region> --http-tokens no-pre
 
 2026-11-20 的一次部署测试（主区域 ap-southeast-1，24 个已启用区域）覆盖了：堆栈创建、三次更新、一次失败后回滚的更新、删除；GuardDuty 在已有检测器与没有检测器的区域；主区域与其他区域示例发现的告警；AWS WAF 模式切换；Bedrock 策略对真实模型调用的拒绝与放行。
 
-模板 1.1 版（即当前版本）于 2026-11-22 在相同环境中再次部署：创建、两次更新、删除。已检查：跟踪使用该密钥记录，日志文件以该密钥做 SSE-KMS 加密；主题已加密，主区域与其他区域示例发现的告警仍能送达；Cost Anomaly Detection 订阅状态为已确认；函数向其加密的日志组写入日志；通过 `WafResourceArn` 将 Web ACL 关联到一个内部 Application Load Balancer；在私有子网中启动一台没有实例配置文件、没有公网 IP 的实例，实例要求 IMDSv2（IMDSv1 请求返回 401），根卷已加密，并通过模板创建的角色注册到 Systems Manager、执行了一条命令；删除堆栈时移除了转发规则、重置了服务设置、移除了告警订阅，并保留了密钥与日志存储桶。
+模板 1.1 版于 2026-11-22 在相同环境中再次部署：创建、两次更新、删除。已检查：跟踪使用该密钥记录，日志文件以该密钥做 SSE-KMS 加密；主题已加密，主区域与其他区域示例发现的告警仍能送达；Cost Anomaly Detection 订阅状态为已确认；函数向其加密的日志组写入日志；通过 `WafResourceArn` 将 Web ACL 关联到一个内部 Application Load Balancer；在私有子网中启动一台没有实例配置文件、没有公网 IP 的实例，实例要求 IMDSv2（IMDSv1 请求返回 401），根卷已加密，并通过模板创建的角色注册到 Systems Manager、执行了一条命令；删除堆栈时移除了转发规则、重置了服务设置、移除了告警订阅，并保留了密钥与日志存储桶。
+
+模板 1.2 版（即当前版本）将参数 `BedrockAttachUsers` 替换为 `BedrockAttachGroups`，于 2026-11-22 在相同环境中部署，参数为 `CreateCloudTrail=false`、`EnableGuardDutyAiProtection=true`、一个允许的 IP 段和一个 IAM 用户组：创建、两次更新（移除用户组；重新加入用户组并增加第二个 IP 段）、删除。已检查：创建后策略已附加到用户组，两次更新分别解除和重新附加，删除堆栈时解除；GuardDuty AI Protection 在 18 个区域由关闭变为开启，另 6 个区域原已开启；未创建跟踪；验证脚本报告第 2–5、7、8 项通过。
 
 ## 安全
 

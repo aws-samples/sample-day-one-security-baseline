@@ -14,8 +14,7 @@ q() { aws "$@" --output text 2>/dev/null; }
 ACCT=$(q sts get-caller-identity --query Account) || { echo "Cannot read the account identity. Check your credentials."; exit 2; }
 REGIONS=$(q ec2 describe-regions --region "$HOME_REGION" --query 'Regions[].RegionName')
 if [ -z "$REGIONS" ]; then echo "Cannot list Regions. Check the home Region name and your permissions."; exit 2; fi
-# shellcheck disable=SC2086  # word splitting of the Region list is intended
-N=$(echo $REGIONS | wc -w)
+N=$(printf '%s\n' "$REGIONS" | wc -w | tr -d ' ')
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 DHMC=/ssm/managed-instance/default-ec2-instance-management-role
 
@@ -32,7 +31,7 @@ for r in $REGIONS; do
     fi
     ebs=$(q ec2 get-ebs-encryption-by-default --region "$r" --query EbsEncryptionByDefault)
     imds=$(q ec2 get-instance-metadata-defaults --region "$r" --query AccountLevel.HttpTokens)
-    dhmc=$(q ssm get-service-setting --region "$r" --setting-id $DHMC --query ServiceSetting.Status)
+    dhmc=$(q ssm get-service-setting --region "$r" --setting-id "$DHMC" --query ServiceSetting.Status)
     v1=$(q ec2 describe-instances --region "$r" \
           --filters Name=metadata-options.http-tokens,Values=optional Name=instance-state-name,Values=running,stopped \
           --query 'length(Reservations[].Instances[])')
@@ -68,7 +67,7 @@ if [ "$IDC" -gt 0 ]; then ok "IAM Identity Center is enabled"; else bad "IAM Ide
 ACTIVE=0
 for u in $(q iam list-users --query 'Users[].UserName'); do
   k=$(q iam list-access-keys --user-name "$u" --query "length(AccessKeyMetadata[?Status=='Active'])")
-  ACTIVE=$((ACTIVE + ${k:-0}))
+  k=${k:-0}; ACTIVE=$((ACTIVE + k))
 done
 if [ "$ACTIVE" -eq 0 ]; then ok "IAM users: ${USERS:-0}, no active long-term access keys"
 else info "IAM users: ${USERS:-0}, active long-term access keys: $ACTIVE; prefer temporary credentials from IAM roles"; fi
