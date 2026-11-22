@@ -1,0 +1,242 @@
+# Day-One Security Baseline for a Single AWS Account
+
+[Chinese (Simplified)](README.zh-CN.md)
+
+A sample AWS CloudFormation template that turns on a set of day-one security settings in **one AWS account** with a single stack, plus a read-only script that checks the result.
+
+> **Disclaimer — sample code, not production-ready.** This repository is sample code for demonstration and learning. It is not production-ready and comes without warranty or support. It changes account-level settings and enables billable services. Review the template and the code, adapt them to your requirements, and test in a non-production account before any use. You are responsible for testing, securing and operating whatever you deploy from it.
+
+## What it does
+
+| # | Item | What the template does | Scope |
+|---|---|---|---|
+| 1 | IAM Identity Center + root user MFA | Not configured by the template. Manual steps; the verification script checks them. | Account |
+| 2 | AWS Budgets + AWS Cost Anomaly Detection | Monthly cost budget with e-mail alerts at 80% and 100% of actual cost and 100% of forecasted cost; an immediate anomaly alert above a threshold. | Account |
+| 3 | AWS CloudTrail + AWS Config | Multi-Region trail with log file validation, log files encrypted with a customer managed AWS KMS key and written to a protected log bucket; AWS Config recorder and delivery channel. | Trail: all Regions. Config: home Region and `AdditionalRegions` |
+| 4 | Amazon GuardDuty | Enables a detector; findings with severity 7 or higher are forwarded to the home Region and sent by e-mail. | Every enabled Region |
+| 5 | AWS Security Hub CSPM | Enables Security Hub CSPM and the AWS Foundational Security Best Practices (FSBP) standard. | Home Region and `AdditionalRegions` |
+| 6 | AWS WAF | Web ACL with a per-IP rate limit and three AWS managed rule groups (optional PHP rule group); optional association with an Application Load Balancer or API Gateway stage. | Home Region |
+| 7 | Session Manager + IMDSv2 | Default Host Management Configuration; account default that requires IMDSv2 for new instances. | Every enabled Region |
+| 8 | Amazon S3 Block Public Access + Amazon EBS encryption by default | All four account-level Block Public Access settings; EBS encryption by default. | Account / every enabled Region |
+
+Optional add-ons for accounts that call Amazon Bedrock: GuardDuty AI Protection, and an IAM managed policy that denies model invocation from outside listed source IP ranges or VPC endpoints.
+
+The **home Region** is the Region of the stack. Deploy one stack per account.
+
+## How it works
+
+- **Native CloudFormation resources** in the home Region: a customer managed AWS KMS key (alias `alias/<stack name>`, automatic rotation on) that encrypts the CloudTrail log files, the alert topic and the function's log group; an Amazon SNS topic with an e-mail subscription; the budget; the log bucket and its bucket policy; the trail, named `<stack name>-trail`; an Amazon EventBridge rule that sends high-severity GuardDuty findings to the topic; the web ACL; an Amazon CloudWatch Logs log group for the function (90 days retention); three IAM roles (Default Host Management Configuration, cross-Region event forwarding, the function) and, when requested, the Bedrock restriction policy.
+- **A custom resource** backed by an inline AWS Lambda function (`src/fn.py`, Python 3.13, runs only when the stack is created, updated or deleted). Settings that exist once per account or per Region cannot be declared safely as resources because they may already exist, so the function *ensures* them instead: it enables what is missing and leaves what is already there. In every enabled Region it turns on EBS encryption by default, the IMDSv2 default, GuardDuty and Default Host Management Configuration; in every Region other than the home Region it also creates an EventBridge rule that forwards high-severity GuardDuty findings to the default event bus of the home Region. In the home Region and `AdditionalRegions` it enables AWS Config and Security Hub CSPM with FSBP. Once per account it turns on S3 Block Public Access and creates the Cost Anomaly Detection alert subscription.
+- **Alert path**: GuardDuty finding (any Region) → EventBridge rule → default event bus in the home Region → EventBridge rule → SNS topic → e-mail. Cost anomalies are published to the same topic. Budget alerts are e-mailed by AWS Budgets directly.
+
+`day1-security-baseline.yaml` is generated from `src/template.src.yaml` and `src/fn.py` by `python3 src/build.py`. The template is ASCII-only on purpose: CloudFormation replaces non-ASCII characters in templates with `?`.
+
+## Prerequisites
+
+- An IAM principal with administrator permissions in the account.
+- AWS CLI v2 (AWS CloudShell works).
+- A home Region (where most workloads run) and an e-mail address for alerts (a team distribution list is recommended).
+- If the account already has a multi-Region trail, plan to set `CreateCloudTrail=false`. If the account has buckets that must stay publicly readable, plan to set `BlockS3PublicAccess=false`.
+
+## Deploy
+
+Run in the home Region. Only `NotificationEmail` is required.
+
+```bash
+aws cloudformation create-stack --stack-name day1-security-baseline \
+  --template-body file://day1-security-baseline.yaml --capabilities CAPABILITY_IAM \
+  --parameters ParameterKey=NotificationEmail,ParameterValue=security@example.com \
+               ParameterKey=MonthlyBudgetUSD,ParameterValue=1000
+
+aws cloudformation wait stack-create-complete --stack-name day1-security-baseline
+
+aws cloudformation describe-stacks --stack-name day1-security-baseline \
+  --query 'Stacks[0].[StackStatus,Outputs[].[OutputKey,OutputValue]]' --output json
+```
+
+Creation takes two to three minutes. `BaselineWarnings` is `none` when every item completed. `BaselineSummary` lists the result per item (`new` = enabled by this deployment, `existing` = was already enabled, `ok` = setting applied), for example:
+
+```
+guardduty: existing=18 new=6; security-hub: new=1; config: new=1; session-manager: existing=4 new=20;
+ebs-encryption: ok=24; imdsv2: ok=24; forward-findings: ok=23; s3-block-public: ok=1; cost-anomaly: existing-monitor=1
+```
+
+### After deployment
+
+1. Confirm the subscription e-mail (subject `AWS Notification - Subscription Confirmation`). Until it is confirmed, cost anomaly alerts and GuardDuty alerts are not delivered. Budget alerts need no confirmation.
+2. Enable MFA for the root user and make sure the root user has no access keys.
+3. Enable IAM Identity Center and sign in through it; use IAM roles for workloads and retire long-term access keys of IAM users. See [Limitations](#limitations) for accounts that are members of someone else's organization.
+4. AWS WAF starts in `Count` mode and blocks nothing. Associate the web ACL with your entry point (`WafResourceArn` for an Application Load Balancer or API Gateway stage; for Amazon CloudFront select the web ACL in the distribution settings, its ARN is the `WebAclArn` output), review the matches, then update the stack with `WafMode=Block`.
+5. The IMDSv2 default applies to new instances only. The verification script reports how many existing instances still allow IMDSv1.
+
+## Verify
+
+```bash
+bash verify-baseline.sh ap-southeast-1      # argument: the home Region
+```
+
+The script only reads configuration. It prints `[PASS]`, `[TODO]` or `[REVIEW]` per check; the exit code is the number of `[TODO]` items.
+
+## Parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `NotificationEmail` | (required) | Receives budget alerts, cost anomaly alerts and high-severity GuardDuty findings. |
+| `MonthlyBudgetUSD` | `1000` | Monthly cost budget. Minimum 1. |
+| `AnomalyThresholdUSD` | `100` | A cost anomaly with at least this total impact triggers an immediate alert. Minimum 1. |
+| `CreateCloudTrail` | `true` | Creates a multi-Region trail. Choose `false` if the account already has one. |
+| `LogRetentionDays` | `365` | Retention of CloudTrail and AWS Config logs in the log bucket. Minimum 90. |
+| `AdditionalRegions` | empty | Other Regions where AWS Config and Security Hub are also enabled, comma-separated. |
+| `BlockS3PublicAccess` | `true` | Turns on account-level S3 Block Public Access. |
+| `WafScope` | `REGIONAL` | `REGIONAL` (Application Load Balancer, API Gateway), `CLOUDFRONT` (the stack must then be deployed in us-east-1) or `NONE` (no web ACL). |
+| `WafMode` | `Count` | `Count` counts matching requests without blocking; `Block` enforces the rules. |
+| `WafRateLimit` | `2000` | Maximum requests from one IP address in 5 minutes. Minimum 100. |
+| `WafPhpRules` | `false` | Adds `AWSManagedRulesPHPRuleSet`. |
+| `WafResourceArn` | empty | With scope `REGIONAL`, the ARN of the Application Load Balancer or API Gateway stage to associate. |
+| `EnableGuardDutyAiProtection` | `false` | Turns on GuardDuty AI Protection in every Region where it is offered. |
+| `BedrockAllowedCidrs` | empty | Public egress IP ranges allowed to invoke Bedrock models, comma-separated. |
+| `BedrockAllowedVpcEndpoints` | empty | VPC endpoint IDs allowed to invoke Bedrock models, comma-separated. |
+| `BedrockAttachRoles` | empty | Names of IAM roles the restriction policy is attached to, comma-separated. |
+| `BedrockAttachUsers` | empty | Names of IAM users the restriction policy is attached to, comma-separated. |
+| `ReapplyToken` | `1` | Change to any new value in a stack update to run the checks again in every Region. |
+
+The web ACL contains: a per-IP rate-based rule, `AWSManagedRulesAmazonIpReputationList`, `AWSManagedRulesKnownBadInputsRuleSet`, `AWSManagedRulesCommonRuleSet` and, optionally, `AWSManagedRulesPHPRuleSet`.
+
+The Bedrock restriction policy is created when `BedrockAllowedCidrs` or `BedrockAllowedVpcEndpoints` is not empty. It denies `bedrock:InvokeModel*` (which covers `InvokeModel` and `InvokeModelWithResponseStream`) unless the request comes from a listed IP range or VPC endpoint; calls made by an AWS service on your behalf are not restricted. It only affects the roles and users it is attached to.
+
+Stack outputs: `BaselineSummary`, `BaselineWarnings`, `RegionsCovered`, `AlertTopicArn`, `LogBucketName`, `KmsKeyArn`, and, when applicable, `WebAclArn` and `BedrockPolicyArn`.
+
+## Effect on existing settings
+
+| Item | Behavior |
+|---|---|
+| GuardDuty | Regions that already have a detector are left alone; a suspended detector is re-enabled. |
+| AWS Config | A recorder that is recording is left alone; a stopped recorder is started. |
+| Security Hub | Already enabled Regions are left alone; FSBP is enabled if it is not. |
+| Cost Anomaly Detection | An existing AWS-services monitor is reused; only the alert subscription is added. |
+| Default Host Management Configuration | Regions where you already configured your own role keep it. It applies to instances with SSM Agent 3.2.582.0 or later that use IMDSv2. |
+| CloudTrail | With `CreateCloudTrail=true` a new trail is created. A second multi-Region trail records management events twice and is charged. |
+| S3 Block Public Access | Once on, no bucket or object in the account can be public, including buckets that were public before. |
+| EBS encryption by default | Applies to volumes created afterwards, with the AWS managed key `aws/ebs`. Existing volumes are unchanged. |
+| IMDSv2 | Applies to instances launched afterwards that do not set metadata options explicitly. |
+| AWS WAF | Starts in `Count` mode. A web ACL is charged even when it is not associated. |
+
+## Update
+
+`update-stack` needs every parameter you ever set: pass `UsePreviousValue=true` for the ones you keep, otherwise they fall back to the default. Example that switches AWS WAF to blocking:
+
+```bash
+aws cloudformation update-stack --stack-name day1-security-baseline \
+  --use-previous-template --capabilities CAPABILITY_IAM \
+  --parameters ParameterKey=NotificationEmail,UsePreviousValue=true \
+               ParameterKey=MonthlyBudgetUSD,UsePreviousValue=true \
+               ParameterKey=WafMode,ParameterValue=Block
+
+aws cloudformation wait stack-update-complete --stack-name day1-security-baseline
+```
+
+A failed update rolls the stack back to its previous state.
+
+## Delete
+
+```bash
+aws cloudformation delete-stack --stack-name day1-security-baseline
+aws cloudformation wait stack-delete-complete --stack-name day1-security-baseline
+```
+
+Deleting the stack does **not** turn the security services and account settings off.
+
+| Removed with the stack | Stays after deletion |
+|---|---|
+| Alert topic and e-mail subscription, budget, cost anomaly alert subscription (and the anomaly monitor, if this stack created it), trail, web ACL and its association, GuardDuty alert rule and the forwarding rules in other Regions, Bedrock restriction policy, Default Host Management Configuration (reset to not configured), the key alias, the function's log group, the IAM roles and the Lambda function | GuardDuty detectors, AWS Config recorders, Security Hub, account-level S3 Block Public Access, EBS encryption by default, the IMDSv2 default, the log bucket and its logs, the KMS key |
+
+Deleting the trail produces a low-severity GuardDuty finding `Stealth:IAMUser/CloudTrailLoggingDisabled`; that is expected.
+
+The KMS key is kept on purpose: the CloudTrail log files in the retained log bucket are encrypted with it and cannot be read without it. The key is charged until it is deleted, and a stack created later gets a new key. Note the `KmsKeyArn` and `LogBucketName` outputs before deleting the stack. When the logs are no longer needed, empty the log bucket (all object versions) and delete it, then schedule the key for deletion:
+
+```bash
+aws kms schedule-key-deletion --key-id <key ID or KmsKeyArn> --pending-window-in-days 7
+```
+
+To turn retained settings off, run per Region:
+
+```bash
+# Security Hub. Its AWS Config rules are removed by the service in the background over several minutes;
+# do not delete the Security Hub service-linked role before they are gone.
+aws securityhub disable-security-hub --region <region>
+
+# AWS Config
+aws configservice stop-configuration-recorder --region <region> --configuration-recorder-name default
+aws configservice delete-delivery-channel --region <region> --delivery-channel-name default
+aws configservice delete-configuration-recorder --region <region> --configuration-recorder-name default
+
+# GuardDuty
+aws guardduty delete-detector --region <region> --detector-id <detector-id>
+
+# EBS encryption by default and the IMDSv2 default
+aws ec2 disable-ebs-encryption-by-default --region <region>
+aws ec2 modify-instance-metadata-defaults --region <region> --http-tokens no-preference
+```
+
+## Cost
+
+| Item | Charging |
+|---|---|
+| AWS Budgets, Cost Anomaly Detection | No separate charge for this usage |
+| CloudTrail | The first copy of management events in each Region is free; log storage is charged by Amazon S3 |
+| AWS Config | Charged per configuration item recorded |
+| GuardDuty | 30-day trial per Region, then charged by the volume of events and logs analyzed |
+| Security Hub CSPM | 30-day trial, then charged per security check |
+| AWS WAF | Charged per web ACL, per rule and per request, also when not associated |
+| Session Manager, IMDSv2, S3 Block Public Access, EBS encryption by default | No separate charge |
+| GuardDuty AI Protection | 30-day trial, then usage-based |
+| AWS KMS | One customer managed key: a monthly charge plus requests. The key stays after stack deletion and is charged until its deletion is scheduled |
+| Lambda, EventBridge, SNS, CloudWatch Logs | Negligible: the function runs only on stack operations |
+
+See the pricing page of each service for current prices.
+
+## Limitations
+
+- **Single account.** The template does not use AWS Organizations, AWS Control Tower or StackSets and does not configure anything across accounts. Inside the one account it covers every enabled Region through the custom resource.
+- **IAM Identity Center and root user MFA are manual.** IAM Identity Center for AWS account access has to be enabled from the management account of the organization, or administered by a delegated administrator account. If your account is a member of an organization you do not manage (for example when a reseller pays for the account), agree with the owner of the management account first.
+- **Opt-in Regions** that are not enabled are not touched. After enabling a Region, update the stack with a new `ReapplyToken`.
+- **AWS China Regions and AWS GovCloud (US)** were not tested.
+- **Not exercised in a real deployment**: attaching the Bedrock policy to IAM users (`BedrockAttachUsers`), `EnableGuardDutyAiProtection=true` through the stack (the function was run against detectors directly), deployment in a brand-new account where Cost Explorer has never been opened, and creating the stack from the console. `aws guardduty delete-detector` was issued but denied by an organization policy in the test account. Delivery of a real cost anomaly alert through the encrypted topic was not observed; the service reported the subscription as confirmed.
+- A problem in a Region other than the home Region (for example an organization policy that denies an action there) does not fail the stack; it is reported in `BaselineWarnings`.
+
+## Troubleshooting
+
+| Symptom | Action |
+|---|---|
+| Creation fails with `With web ACL scope CLOUDFRONT the stack must be deployed in us-east-1` | Delete the stack; use `REGIONAL` or `NONE`, or deploy in us-east-1. |
+| Creation fails with `AdditionalRegions not enabled in this account` | Delete the stack, correct the list, create again. |
+| Creation fails with `Failed: <region>/<item>/<error code>` | That item could not be applied in the home Region, typically missing permissions or an organization policy. Fix, delete the stack, create again. |
+| `BaselineWarnings` is not `none` | The listed Region/item/error code did not complete; the rest did. Fix the cause and update the stack with a new `ReapplyToken`. |
+| No cost anomaly or GuardDuty e-mails | The e-mail subscription is not confirmed yet. |
+| A stack with the same name cannot be created after a failure | The failed stack is in `ROLLBACK_COMPLETE`; delete it first. |
+
+## Testing
+
+- `python3 test/dryrun.py <real|fresh> <Create|Delete> <home-region> [additional-regions] [true]` runs the Lambda code locally (the optional last argument turns on the GuardDuty AI Protection step). Every mutating call is validated against the API model and intercepted, so nothing is changed; `fresh` simulates an account where nothing is enabled yet.
+- `python3 test/policies.py` renders every identity, trust, bucket, topic and key policy in the template and runs IAM Access Analyzer `ValidatePolicy` on it (needs `cfn-lint` for its YAML loader).
+- `python3 test/simulate.py` checks the three shapes of the Bedrock restriction policy with the IAM policy simulator.
+
+A deployment test on 2026-11-20 (home Region ap-southeast-1, 24 enabled Regions) covered stack creation, three updates, a failed update that rolled back, and deletion; GuardDuty in Regions with and without an existing detector; alerts for sample findings from the home Region and from another Region; the AWS WAF mode switch; and the Bedrock policy denying and allowing a real model invocation.
+
+Version 1.1 of the template (this version) was deployed again on 2026-11-22 in the same setup: creation, two updates and deletion. Checked: the trail logs with the key and its log files are SSE-KMS encrypted with it; the topic is encrypted and alerts for sample findings from the home Region and from another Region still arrive; the Cost Anomaly Detection subscription is confirmed; the function writes to its encrypted log group; the web ACL was associated with an internal Application Load Balancer through `WafResourceArn`; an instance launched in a private subnet without an instance profile and without a public IP address came up requiring IMDSv2 (an IMDSv1 request was answered with 401), with an encrypted root volume, registered with Systems Manager through the role created by the template and ran a command; deletion removed the forwarding rules, reset the service setting, removed the alert subscription and kept the key and the log bucket.
+
+## Security
+
+- The Lambda function has no network listener and is invoked only by CloudFormation during stack operations. Its role has one inline policy with explicit actions and no AWS managed policy. `Resource: "*"` is used only for the account-level and enablement actions that do not support resource-level permissions and for four read-only list calls (`config:DescribeConfigurationRecorders`, `config:DescribeConfigurationRecorderStatus`, `ce:GetAnomalyMonitors`, `ce:GetAnomalySubscriptions`). Everything else is scoped: GuardDuty detectors of the account, the Security Hub hub, AWS Config recorders, the one Systems Manager service setting, Cost Anomaly Detection monitors and subscriptions, the forwarding rule name, service-linked role creation under `aws-service-role/` for four named services, `iam:PassRole` for three role ARNs, and the function's own log group.
+- The trust policies of the three roles allow only their service principal (`lambda.amazonaws.com`, `events.amazonaws.com`, `ssm.amazonaws.com`) and carry an `aws:SourceAccount` condition.
+- The KMS key has automatic rotation on. Its key policy lets the account administer it through IAM, CloudTrail use it only for this stack's trail (`aws:SourceArn` plus the CloudTrail encryption context), Cost Anomaly Detection only on behalf of this account (`aws:SourceAccount`) and CloudWatch Logs only for log groups whose name starts with the stack name. The statement for EventBridge has no condition: the EventBridge documentation gives the key policy statement for encrypted topics without conditions, and the template follows it.
+- The log bucket blocks public access, enforces TLS, is versioned and encrypted, and accepts writes only from this stack's trail (`aws:SourceArn`) and from AWS Config of the same account (`aws:SourceAccount`). CloudTrail log files in it are encrypted with the KMS key. It is retained when the stack is deleted.
+- The alert topic is encrypted with the KMS key and accepts messages only from EventBridge and Cost Anomaly Detection of the same account. Alert e-mails contain finding type, severity, account ID, Region, time, title and finding ID.
+- The function's log group is encrypted with the KMS key and keeps logs for 90 days. The function logs the request type, the names of the resource properties, the result summary and error messages.
+- No credentials, account IDs or endpoints are stored in the repository.
+
+See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for how to report a security issue.
+
+## License
+
+This library is licensed under the MIT-0 License. See the [LICENSE](LICENSE) file.

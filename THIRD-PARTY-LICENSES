@@ -1,0 +1,16 @@
+This repository does not vendor or redistribute any third-party source code, binaries,
+images, fonts, datasets or model weights.
+
+Runtime dependency (not distributed with this repository)
+----------------------------------------------------------
+The AWS Lambda function in the template (src/fn.py, inlined into day1-security-baseline.yaml)
+uses boto3 and botocore as provided by the AWS Lambda Python runtime, and the cfnresponse
+module that AWS CloudFormation supplies for inline functions.
+
+  boto3      Apache License 2.0   https://github.com/boto/boto3
+  botocore   Apache License 2.0   https://github.com/boto/botocore
+
+Tools used by the optional local tests (installed by the user, not distributed here)
+-------------------------------------------------------------------------------------
+  boto3 / botocore   Apache License 2.0
+  cfn-lint           MIT No Attribution (MIT-0)   https://github.com/aws-cloudformation/cfn-lint

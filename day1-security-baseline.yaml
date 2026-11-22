@@ -1,0 +1,921 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Day-1 security baseline for a single AWS account, v1.1 - turns on the eight default-on security settings in one deployment
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Notifications and cost}
+        Parameters: [NotificationEmail, MonthlyBudgetUSD, AnomalyThresholdUSD]
+      - Label: {default: Logging and detection}
+        Parameters: [CreateCloudTrail, LogRetentionDays, AdditionalRegions]
+      - Label: {default: Data}
+        Parameters: [BlockS3PublicAccess]
+      - Label: {default: 'AWS WAF (for accounts with a public web entry point)'}
+        Parameters: [WafScope, WafMode, WafRateLimit, WafPhpRules, WafResourceArn]
+      - Label: {default: 'Amazon Bedrock (for accounts that call Bedrock)'}
+        Parameters: [EnableGuardDutyAiProtection, BedrockAllowedCidrs, BedrockAllowedVpcEndpoints, BedrockAttachRoles, BedrockAttachUsers]
+      - Label: {default: Other}
+        Parameters: [ReapplyToken]
+    ParameterLabels:
+      NotificationEmail: {default: Alert e-mail address}
+      MonthlyBudgetUSD: {default: 'Monthly budget (USD)'}
+      AnomalyThresholdUSD: {default: 'Cost anomaly alert threshold (USD)'}
+      CreateCloudTrail: {default: Create a CloudTrail trail}
+      LogRetentionDays: {default: 'Log retention (days)'}
+      AdditionalRegions: {default: Additional workload Regions}
+      BlockS3PublicAccess: {default: Account-level S3 Block Public Access}
+      WafScope: {default: Web ACL scope}
+      WafMode: {default: Rule action}
+      WafRateLimit: {default: Rate limit per IP}
+      WafPhpRules: {default: PHP rule group}
+      WafResourceArn: {default: Resource ARN to associate}
+      EnableGuardDutyAiProtection: {default: GuardDuty AI Protection}
+      BedrockAllowedCidrs: {default: Source IP ranges allowed to call Bedrock}
+      BedrockAllowedVpcEndpoints: {default: VPC endpoints allowed to call Bedrock}
+      BedrockAttachRoles: {default: IAM roles to attach the restriction to}
+      BedrockAttachUsers: {default: IAM users to attach the restriction to}
+      ReapplyToken: {default: Re-apply token}
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    ConstraintDescription: Enter a valid e-mail address.
+    Description: Receives budget alerts, cost anomaly alerts and high-severity GuardDuty findings. Confirm the subscription e-mail after deployment.
+  MonthlyBudgetUSD:
+    Type: Number
+    Default: 1000
+    MinValue: 1
+    Description: An e-mail is sent when actual cost passes 80% and 100% of this amount, and when forecasted cost passes 100%.
+  AnomalyThresholdUSD:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    Description: An alert is sent as soon as a detected cost anomaly reaches this total impact.
+  CreateCloudTrail:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Creates a multi-Region trail that writes to the protected log bucket. Choose false if the account already has a multi-Region trail.
+  LogRetentionDays:
+    Type: Number
+    Default: 365
+    MinValue: 90
+    Description: How long CloudTrail and AWS Config logs are kept in the log bucket.
+  AdditionalRegions:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: 'Regions other than the stack Region where AWS Config and Security Hub are also enabled, comma-separated, for example us-west-2,eu-central-1. May be left empty.'
+  BlockS3PublicAccess:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: 'When true, no bucket in the account can be made public. Choose false only if the account has buckets that must stay publicly readable (for example a static website); serving them through CloudFront is recommended instead.'
+  WafScope:
+    Type: String
+    Default: REGIONAL
+    AllowedValues: [REGIONAL, CLOUDFRONT, NONE]
+    Description: 'REGIONAL for an Application Load Balancer or API Gateway; CLOUDFRONT for a CloudFront distribution (the stack must be deployed in us-east-1); NONE if the account has no public web entry point.'
+  WafMode:
+    Type: String
+    Default: Count
+    AllowedValues: [Count, Block]
+    Description: 'Count only counts matching requests and blocks nothing, for observation before go-live. Change to Block after confirming that legitimate requests are not matched.'
+  WafRateLimit:
+    Type: Number
+    Default: 2000
+    MinValue: 100
+    Description: Maximum number of requests from one IP address in 5 minutes.
+  WafPhpRules:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Choose true if the application behind the entry point runs PHP. Adds AWSManagedRulesPHPRuleSet.
+  WafResourceArn:
+    Type: String
+    Default: ''
+    Description: For scope REGIONAL, the ARN of the Application Load Balancer or API Gateway stage to associate. Leave empty to create the web ACL without associating it.
+  EnableGuardDutyAiProtection:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Choose true if the account calls Amazon Bedrock. Turns on GuardDuty AI Protection in every Region where it is offered.
+  BedrockAllowedCidrs:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: 'Public egress IP ranges of your company, comma-separated, for example 203.0.113.10/32. If this and the next parameter are both empty, no Bedrock restriction policy is created.'
+  BedrockAllowedVpcEndpoints:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: 'IDs of the VPC endpoints used to call Bedrock, comma-separated, for example vpce-0123456789abcdef0.'
+  BedrockAttachRoles:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: 'Names of the IAM roles that call Bedrock, comma-separated. The restriction policy is attached to them.'
+  BedrockAttachUsers:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: 'Names of the IAM users that call Bedrock, comma-separated. The restriction policy is attached to them.'
+  ReapplyToken:
+    Type: String
+    Default: '1'
+    Description: 'Change to any new value when updating the stack to run the checks again in every Region (for example after a new Region is enabled in the account).'
+
+Rules:
+  CloudFrontScopeRegion:
+    RuleCondition: !Equals [!Ref WafScope, CLOUDFRONT]
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-1]
+        AssertDescription: With web ACL scope CLOUDFRONT the stack must be deployed in us-east-1.
+
+Conditions:
+  CreateTrail: !Equals [!Ref CreateCloudTrail, 'true']
+  UseWaf: !Not [!Equals [!Ref WafScope, NONE]]
+  WafBlock: !Equals [!Ref WafMode, Block]
+  WafPhp: !Equals [!Ref WafPhpRules, 'true']
+  WafAssociate: !And [!Equals [!Ref WafScope, REGIONAL], !Not [!Equals [!Ref WafResourceArn, '']]]
+  HasCidrs: !Not [!Equals [!Join ['', !Ref BedrockAllowedCidrs], '']]
+  HasVpce: !Not [!Equals [!Join ['', !Ref BedrockAllowedVpcEndpoints], '']]
+  UseBedrock: !Or [!Condition HasCidrs, !Condition HasVpce]
+  HasBedrockRoles: !Not [!Equals [!Join ['', !Ref BedrockAttachRoles], '']]
+  HasBedrockUsers: !Not [!Equals [!Join ['', !Ref BedrockAttachUsers], '']]
+
+Resources:
+  # ---------- Encryption key: CloudTrail log files, the alert topic, the baseline function log ----------
+  BaselineKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Day-1 security baseline - encrypts CloudTrail log files, the alert topic and the baseline function log
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: kms:*
+            Resource: '*'
+          - Sid: CloudTrailEncryptLogs
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: kms:GenerateDataKey*
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-trail'
+              StringLike:
+                kms:EncryptionContext:aws:cloudtrail:arn: !Sub 'arn:${AWS::Partition}:cloudtrail:*:${AWS::AccountId}:trail/*'
+          - Sid: CloudTrailDescribeKey
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: kms:DescribeKey
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-trail'
+          - Sid: EventBridgePublishToAlertTopic
+            Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: [kms:GenerateDataKey, kms:Decrypt]
+            Resource: '*'
+          - Sid: CostAnomalyDetectionPublishToAlertTopic
+            Effect: Allow
+            Principal: {Service: costalerts.amazonaws.com}
+            Action: [kms:GenerateDataKey*, kms:Decrypt]
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: BaselineFunctionLog
+            Effect: Allow
+            Principal:
+              Service: !Sub 'logs.${AWS::Region}.amazonaws.com'
+            Action: [kms:Encrypt*, kms:Decrypt*, kms:ReEncrypt*, kms:GenerateDataKey*, kms:Describe*]
+            Resource: '*'
+            Condition:
+              StringLike:
+                kms:EncryptionContext:aws:logs:arn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${AWS::StackName}-*'
+
+  BaselineKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${AWS::StackName}'
+      TargetKeyId: !Ref BaselineKey
+
+  # ---------- Notifications ----------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: AWS Security Baseline
+      KmsMasterKeyId: !Ref BaselineKey
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref NotificationEmail
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeAndCostAnomalyDetection
+            Effect: Allow
+            Principal:
+              Service: [events.amazonaws.com, costalerts.amazonaws.com]
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # ---------- 2 Cost: AWS Budgets (Cost Anomaly Detection is configured by BaselineFunction) ----------
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub '${AWS::StackName}-monthly-cost'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUSD
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80, ThresholdType: PERCENTAGE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref NotificationEmail}]
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref NotificationEmail}]
+        - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref NotificationEmail}]
+
+  # ---------- 3 Audit: log bucket and CloudTrail (AWS Config is enabled by BaselineFunction) ----------
+  LogBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-logs
+            Status: Enabled
+            ExpirationInDays: !Ref LogRetentionDays
+            NoncurrentVersionExpiration: {NoncurrentDays: 30}
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 7}
+
+  LogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt LogBucket.Arn, !Sub '${LogBucket.Arn}/*']
+            Condition:
+              Bool: {aws:SecureTransport: 'false'}
+          - Sid: CloudTrailCheckBucket
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt LogBucket.Arn
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-trail'
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: s3:PutObject
+            Resource: !Sub '${LogBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-trail'
+                s3:x-amz-acl: bucket-owner-full-control
+          - Sid: ConfigCheckBucket
+            Effect: Allow
+            Principal: {Service: config.amazonaws.com}
+            Action: [s3:GetBucketAcl, s3:ListBucket]
+            Resource: !GetAtt LogBucket.Arn
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+          - Sid: ConfigWrite
+            Effect: Allow
+            Principal: {Service: config.amazonaws.com}
+            Action: s3:PutObject
+            Resource: !Sub '${LogBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                s3:x-amz-acl: bucket-owner-full-control
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    Condition: CreateTrail
+    DependsOn: LogBucketPolicy
+    Properties:
+      TrailName: !Sub '${AWS::StackName}-trail'
+      S3BucketName: !Ref LogBucket
+      KMSKeyId: !GetAtt BaselineKey.Arn
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+
+  # ---------- 4 GuardDuty: alert on high-severity findings (detectors are enabled by BaselineFunction) ----------
+  GuardDutyAlertRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Sends GuardDuty findings of severity 7 and above to the alert topic, including findings forwarded from other Regions
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+        detail:
+          severity: [{numeric: ['>=', 7]}]
+      Targets:
+        - Id: alert-topic
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap:
+              account: $.account
+              region: $.region
+              time: $.time
+              severity: $.detail.severity
+              type: $.detail.type
+              title: $.detail.title
+              id: $.detail.id
+            # EventBridge accepts free text only as quoted strings, one per line; the quotes appear in the e-mail.
+            InputTemplate: |
+              "GuardDuty high-severity finding"
+              "Type: <type>"
+              "Severity: <severity>"
+              "Account: <account>    Region: <region>"
+              "Time: <time>"
+              "Title: <title>"
+              "Finding ID: <id>"
+              "Next step: open GuardDuty in that Region in the AWS console and review this finding."
+
+  ForwardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: put-events-to-home-region
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/default'
+
+  # ---------- 6 AWS WAF ----------
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Condition: UseWaf
+    Properties:
+      Scope: !Ref WafScope
+      Description: Day-1 security baseline
+      DefaultAction: {Allow: {}}
+      VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: day1-baseline-web-acl}
+      Rules:
+        - Name: rate-limit-per-ip
+          Priority: 0
+          Action: !If [WafBlock, {Block: {}}, {Count: {}}]
+          Statement:
+            RateBasedStatement: {Limit: !Ref WafRateLimit, AggregateKeyType: IP}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rate-limit-per-ip}
+        - Name: aws-ip-reputation
+          Priority: 1
+          OverrideAction: !If [WafBlock, {None: {}}, {Count: {}}]
+          Statement:
+            ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesAmazonIpReputationList}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-ip-reputation}
+        - Name: aws-known-bad-inputs
+          Priority: 2
+          OverrideAction: !If [WafBlock, {None: {}}, {Count: {}}]
+          Statement:
+            ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesKnownBadInputsRuleSet}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-known-bad-inputs}
+        - Name: aws-common
+          Priority: 3
+          OverrideAction: !If [WafBlock, {None: {}}, {Count: {}}]
+          Statement:
+            ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesCommonRuleSet}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-common}
+        - !If
+          - WafPhp
+          - Name: aws-php
+            Priority: 4
+            OverrideAction: !If [WafBlock, {None: {}}, {Count: {}}]
+            Statement:
+              ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesPHPRuleSet}
+            VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-php}
+          - !Ref AWS::NoValue
+
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Condition: WafAssociate
+    Properties:
+      ResourceArn: !Ref WafResourceArn
+      WebACLArn: !GetAtt WebAcl.Arn
+
+  # ---------- 7 Session Manager: role used by Default Host Management Configuration ----------
+  SessionManagerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ssm.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedEC2InstanceDefaultPolicy'
+
+  # ---------- Bedrock: restrict where model invocations may come from ----------
+  BedrockSourceRestriction:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: UseBedrock
+    Properties:
+      Description: Allows Amazon Bedrock model invocation only from the listed source IP ranges or VPC endpoints
+      Roles: !If [HasBedrockRoles, !Ref BedrockAttachRoles, !Ref AWS::NoValue]
+      Users: !If [HasBedrockUsers, !Ref BedrockAttachUsers, !Ref AWS::NoValue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyBedrockInvokeFromOtherSources
+            Effect: Deny
+            Action: bedrock:InvokeModel*
+            Resource: '*'
+            Condition:
+              NotIpAddress: !If [HasCidrs, {aws:SourceIp: !Ref BedrockAllowedCidrs}, !Ref AWS::NoValue]
+              StringNotEquals: !If [HasVpce, {aws:SourceVpce: !Ref BedrockAllowedVpcEndpoints}, !Ref AWS::NoValue]
+              Bool: {aws:ViaAWSService: 'false'}
+
+  # ---------- Account-level and multi-Region settings: applied by a custom resource ----------
+  BaselineFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: enable-baseline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Ten of these actions do not support resource-level permissions (Service Authorization
+              # Reference). The other four (config:DescribeConfigurationRecorders,
+              # config:DescribeConfigurationRecorderStatus, ce:GetAnomalyMonitors, ce:GetAnomalySubscriptions)
+              # are read-only calls made without naming a resource, so they need "*" as well.
+              - Sid: ActionsWithoutResourceLevelPermissions
+                Effect: Allow
+                Action:
+                  - ec2:DescribeRegions
+                  - ec2:EnableEbsEncryptionByDefault
+                  - ec2:ModifyInstanceMetadataDefaults
+                  - s3:PutAccountPublicAccessBlock
+                  - guardduty:ListDetectors
+                  - guardduty:CreateDetector
+                  - config:DescribeConfigurationRecorders
+                  - config:DescribeConfigurationRecorderStatus
+                  - config:DescribeDeliveryChannels
+                  - config:PutDeliveryChannel
+                  - ce:GetAnomalyMonitors
+                  - ce:GetAnomalySubscriptions
+                  - ce:CreateAnomalyMonitor
+                  - ce:CreateAnomalySubscription
+                Resource: '*'
+              - Sid: GuardDutyDetectors
+                Effect: Allow
+                Action: [guardduty:GetDetector, guardduty:UpdateDetector]
+                Resource: !Sub 'arn:${AWS::Partition}:guardduty:*:${AWS::AccountId}:detector/*'
+              - Sid: SecurityHub
+                Effect: Allow
+                Action: [securityhub:EnableSecurityHub, securityhub:GetEnabledStandards, securityhub:BatchEnableStandards]
+                Resource: !Sub 'arn:${AWS::Partition}:securityhub:*:${AWS::AccountId}:hub/default'
+              - Sid: ConfigRecorder
+                Effect: Allow
+                Action: [config:PutConfigurationRecorder, config:StartConfigurationRecorder]
+                Resource: !Sub 'arn:${AWS::Partition}:config:*:${AWS::AccountId}:configuration-recorder/*'
+              - Sid: SessionManagerDefaultRoleSetting
+                Effect: Allow
+                Action: [ssm:GetServiceSetting, ssm:UpdateServiceSetting, ssm:ResetServiceSetting]
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:servicesetting/ssm/managed-instance/default-ec2-instance-management-role'
+              - Sid: CostAnomalyResources
+                Effect: Allow
+                Action: [ce:DeleteAnomalyMonitor, ce:UpdateAnomalySubscription, ce:DeleteAnomalySubscription]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ce::${AWS::AccountId}:anomalymonitor/*'
+                  - !Sub 'arn:${AWS::Partition}:ce::${AWS::AccountId}:anomalysubscription/*'
+              - Sid: FunctionLog
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt BaselineFunctionLogGroup.Arn
+              - Sid: ForwardRule
+                Effect: Allow
+                Action: [events:PutRule, events:PutTargets, events:RemoveTargets, events:DeleteRule]
+                Resource: !Sub 'arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/day1-baseline-forward-guardduty'
+              - Sid: ServiceLinkedRoles
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/*'
+                Condition:
+                  StringEquals:
+                    iam:AWSServiceName:
+                      - config.amazonaws.com
+                      - guardduty.amazonaws.com
+                      - malware-protection.guardduty.amazonaws.com
+                      - securityhub.amazonaws.com
+              - Sid: PassRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt SessionManagerRole.Arn
+                  - !GetAtt ForwardRole.Arn
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/config.amazonaws.com/AWSServiceRoleForConfig'
+
+  BaselineFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 90
+      KmsKeyId: !GetAtt BaselineKey.Arn
+
+  BaselineFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      LoggingConfig:
+        LogGroup: !Ref BaselineFunctionLogGroup
+      Description: Day-1 security baseline - enables account-level and multi-region settings
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt BaselineFunctionRole.Arn
+      Timeout: 900
+      MemorySize: 256
+      Code:
+        ZipFile: |
+          # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+          # SPDX-License-Identifier: MIT-0
+          import json
+          import time
+          import traceback
+          from concurrent.futures import ThreadPoolExecutor
+
+          import boto3
+          import cfnresponse
+          from botocore.config import Config
+          from botocore.exceptions import ClientError
+
+          CFG = Config(retries={'max_attempts': 6, 'mode': 'standard'}, connect_timeout=5, read_timeout=20)
+          PHYS = 'day1-security-baseline'
+          DHMC = '/ssm/managed-instance/default-ec2-instance-management-role'
+          RULE = 'day1-baseline-forward-guardduty'
+          MONITOR = 'day1-baseline-services'
+          SUBSCRIPTION = 'day1-baseline-anomaly'
+          FSBP = 'standards/aws-foundational-security-best-practices/v/1.0.0'
+          SEVERITY = {'source': ['aws.guardduty'], 'detail-type': ['GuardDuty Finding'],
+                      'detail': {'severity': [{'numeric': ['>=', 7]}]}}
+
+
+          def cl(service, region):
+              return boto3.client(service, region_name=region, config=CFG)
+
+
+          def code(e):
+              return e.response['Error']['Code'] if isinstance(e, ClientError) else type(e).__name__
+
+
+          class Run:
+              """Runs one step, records its result; a failed step never stops the others."""
+
+              def __init__(self):
+                  self.done, self.warn = [], []
+
+              def step(self, scope, name, fn, *args):
+                  try:
+                      self.done.append((scope, name, fn(*args) or 'ok'))
+                  except Exception as e:
+                      print('WARN', scope, name, repr(e))
+                      self.warn.append((scope, name, code(e)))
+
+              def count(self, name):
+                  got = [r for _, n, r in self.done if n == name]
+                  return ' '.join(f'{k}={got.count(k)}' for k in sorted(set(got))) or 'none'
+
+
+          def retry(fn, codes, tries=6, wait=10):
+              for i in range(tries):
+                  try:
+                      return fn()
+                  except ClientError as e:
+                      if code(e) not in codes or i == tries - 1:
+                          raise
+                      time.sleep(wait)
+
+
+          # ---------- account-wide ----------
+          def s3_block_public(p):
+              cfg = dict.fromkeys(('BlockPublicAcls', 'IgnorePublicAcls', 'BlockPublicPolicy', 'RestrictPublicBuckets'), True)
+              cl('s3control', p['HomeRegion']).put_public_access_block(AccountId=p['AccountId'], PublicAccessBlockConfiguration=cfg)
+
+
+          def cost_anomaly(p):
+              ce = cl('ce', 'us-east-1')
+              monitors = ce.get_anomaly_monitors()['AnomalyMonitors']
+              arn = next((m['MonitorArn'] for m in monitors
+                          if m.get('MonitorType') == 'DIMENSIONAL' and m.get('MonitorDimension') == 'SERVICE'), None)
+              result = 'existing-monitor'
+              if not arn:
+                  arn = ce.create_anomaly_monitor(AnomalyMonitor={
+                      'MonitorName': MONITOR, 'MonitorType': 'DIMENSIONAL', 'MonitorDimension': 'SERVICE'})['MonitorArn']
+                  result = 'new-monitor'
+              sub = {'SubscriptionName': SUBSCRIPTION, 'MonitorArnList': [arn], 'Frequency': 'IMMEDIATE',
+                     'Subscribers': [{'Type': 'SNS', 'Address': p['TopicArn']}],
+                     'ThresholdExpression': {'Dimensions': {'Key': 'ANOMALY_TOTAL_IMPACT_ABSOLUTE',
+                                                            'MatchOptions': ['GREATER_THAN_OR_EQUAL'],
+                                                            'Values': [str(p['AnomalyThreshold'])]}}}
+              mine = [s for s in ce.get_anomaly_subscriptions()['AnomalySubscriptions'] if s['SubscriptionName'] == SUBSCRIPTION]
+              if mine:
+                  ce.update_anomaly_subscription(
+                      SubscriptionArn=mine[0]['SubscriptionArn'], MonitorArnList=sub['MonitorArnList'], Frequency=sub['Frequency'],
+                      Subscribers=sub['Subscribers'], ThresholdExpression=sub['ThresholdExpression'])
+              else:
+                  ce.create_anomaly_subscription(AnomalySubscription=sub)
+              return result
+
+
+          def service_linked_role(service):
+              try:
+                  boto3.client('iam', config=CFG).create_service_linked_role(AWSServiceName=service)
+              except ClientError as e:
+                  if code(e) != 'InvalidInput':  # already exists
+                      raise
+
+
+          # ---------- every enabled region ----------
+          def ebs_encryption(region):
+              cl('ec2', region).enable_ebs_encryption_by_default()
+
+
+          def imdsv2(region):
+              cl('ec2', region).modify_instance_metadata_defaults(HttpTokens='required')
+
+
+          def guardduty(region):
+              gd = cl('guardduty', region)
+              ids = gd.list_detectors()['DetectorIds']
+              if not ids:
+                  gd.create_detector(Enable=True, FindingPublishingFrequency='FIFTEEN_MINUTES')
+                  return 'new'
+              if gd.get_detector(DetectorId=ids[0])['Status'] != 'ENABLED':
+                  gd.update_detector(DetectorId=ids[0], Enable=True)
+                  return 'reenabled'
+              return 'existing'
+
+
+          def ai_protection(region):
+              gd = cl('guardduty', region)
+              det = gd.list_detectors()['DetectorIds'][0]
+              status = {f['Name']: f['Status'] for f in gd.get_detector(DetectorId=det).get('Features', [])}.get('AI_PROTECTION')
+              if status is None:  # not offered in this Region
+                  return 'unavailable'
+              if status == 'ENABLED':
+                  return 'existing'
+              gd.update_detector(DetectorId=det, Features=[{'Name': 'AI_PROTECTION', 'Status': 'ENABLED'}])
+              return 'new'
+
+
+          def session_manager(region, role):
+              ssm = cl('ssm', region)
+              cur = ssm.get_service_setting(SettingId=DHMC)['ServiceSetting']
+              if cur.get('SettingValue') == role:
+                  return 'ok'
+              if cur.get('Status') == 'Customized':  # the account already uses its own role: keep it
+                  return 'existing'
+              ssm.update_service_setting(SettingId=DHMC, SettingValue=role)
+              return 'new'
+
+
+          def forward_findings(region, p):
+              ev = cl('events', region)
+              ev.put_rule(Name=RULE, State='ENABLED', EventPattern=json.dumps(SEVERITY),
+                          Description='Day-1 baseline: forward high-severity GuardDuty findings to ' + p['HomeRegion'])
+              bus = f"arn:{p['Partition']}:events:{p['HomeRegion']}:{p['AccountId']}:event-bus/default"
+              ev.put_targets(Rule=RULE, Targets=[{'Id': 'home', 'Arn': bus, 'RoleArn': p['ForwardRoleArn']}])
+
+
+          # ---------- home region + AdditionalRegions ----------
+          def config_recorder(region, p):
+              cfg = cl('config', region)
+              channel = {'name': 'default', 's3BucketName': p['LogBucket']}
+              recorders = cfg.describe_configuration_recorders()['ConfigurationRecorders']
+              if recorders:
+                  status = cfg.describe_configuration_recorder_status()['ConfigurationRecordersStatus']
+                  if status and status[0].get('recording'):
+                      return 'existing'
+                  name, result = recorders[0]['name'], 'restarted'
+              else:
+                  role = f"arn:{p['Partition']}:iam::{p['AccountId']}:role/aws-service-role/config.amazonaws.com/AWSServiceRoleForConfig"
+                  group = {'allSupported': True, 'includeGlobalResourceTypes': region == p['HomeRegion']}
+                  retry(lambda: cfg.put_configuration_recorder(
+                      ConfigurationRecorder={'name': 'default', 'roleARN': role, 'recordingGroup': group}),
+                      ('InvalidRoleException', 'InsufficientPermissionsException'))
+                  name, result = 'default', 'new'
+              if not cfg.describe_delivery_channels()['DeliveryChannels']:
+                  retry(lambda: cfg.put_delivery_channel(DeliveryChannel=channel),
+                        ('InsufficientDeliveryPolicyException', 'NoSuchBucketException'))
+              cfg.start_configuration_recorder(ConfigurationRecorderName=name)
+              return result
+
+
+          def security_hub(region, p):
+              sh = cl('securityhub', region)
+              result = 'existing'
+              try:
+                  sh.enable_security_hub(EnableDefaultStandards=False, ControlFindingGenerator='SECURITY_CONTROL')
+                  result = 'new'
+              except ClientError as e:
+                  if code(e) != 'ResourceConflictException':  # already enabled
+                      raise
+              arn = f"arn:{p['Partition']}:securityhub:{region}::{FSBP}"
+              enabled = retry(lambda: sh.get_enabled_standards(), ('InvalidAccessException',), wait=5)['StandardsSubscriptions']
+              if arn not in [s['StandardsArn'] for s in enabled]:
+                  sh.batch_enable_standards(StandardsSubscriptionRequests=[{'StandardsArn': arn}])
+              return result
+
+
+          def ensure(p):
+              run = Run()
+              home = p['HomeRegion']
+              regions = sorted(r['RegionName'] for r in cl('ec2', home).describe_regions()['Regions'])
+              full = [home] + [r for r in p.get('AdditionalRegions', []) if r and r != home]
+              unknown = [r for r in full if r not in regions]
+              if unknown:
+                  raise ValueError('AdditionalRegions not enabled in this account: ' + ','.join(unknown))
+
+              if p.get('BlockS3') == 'true':
+                  run.step('account', 's3-block-public', s3_block_public, p)
+              run.step('account', 'cost-anomaly', cost_anomaly, p)
+              run.step('account', 'config-role', service_linked_role, 'config.amazonaws.com')
+
+              def one(region):
+                  run.step(region, 'ebs-encryption', ebs_encryption, region)
+                  run.step(region, 'imdsv2', imdsv2, region)
+                  run.step(region, 'guardduty', guardduty, region)
+                  if p.get('AiProtection') == 'true':
+                      run.step(region, 'ai-protection', ai_protection, region)
+                  run.step(region, 'session-manager', session_manager, region, p['DhmcRole'])
+                  if region != home:
+                      run.step(region, 'forward-findings', forward_findings, region, p)
+                  if region in full:
+                      run.step(region, 'config', config_recorder, region, p)
+                      run.step(region, 'security-hub', security_hub, region, p)
+
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  list(pool.map(one, regions))
+
+              soft = ('cost-anomaly', 'ai-protection')  # reported under Warnings, never fail the stack
+              fatal = [w for w in run.warn if w[0] in (home, 'account') and w[1] not in soft]
+              if fatal:
+                  raise RuntimeError('Failed: ' + '; '.join('/'.join(w) for w in fatal)[:800])
+              names = ('guardduty', 'ai-protection', 'security-hub', 'config', 'session-manager', 'ebs-encryption', 'imdsv2',
+                       'forward-findings', 's3-block-public', 'cost-anomaly')
+              return {'Regions': str(len(regions)),
+                      'Summary': '; '.join(f'{n}: {run.count(n)}' for n in names if run.count(n) != 'none'),
+                      'Warnings': '; '.join('/'.join(w) for w in run.warn)[:1500] or 'none'}
+
+
+          def cleanup(p):
+              """Stack deletion: remove what only this stack uses. Services and account settings stay enabled."""
+              run = Run()
+              home = p['HomeRegion']
+
+              def one(region):
+                  def rule():
+                      ev = cl('events', region)
+                      try:
+                          ev.remove_targets(Rule=RULE, Ids=['home'])
+                          ev.delete_rule(Name=RULE)
+                      except ClientError as e:
+                          if code(e) != 'ResourceNotFoundException':
+                              raise
+
+                  def setting():
+                      ssm = cl('ssm', region)
+                      if ssm.get_service_setting(SettingId=DHMC)['ServiceSetting'].get('SettingValue') == p['DhmcRole']:
+                          ssm.reset_service_setting(SettingId=DHMC)
+
+                  if region != home:
+                      run.step(region, 'forward-findings', rule)
+                  run.step(region, 'session-manager', setting)
+
+              def anomaly():
+                  ce = cl('ce', 'us-east-1')
+                  for s in ce.get_anomaly_subscriptions()['AnomalySubscriptions']:
+                      if s['SubscriptionName'] == SUBSCRIPTION:
+                          ce.delete_anomaly_subscription(SubscriptionArn=s['SubscriptionArn'])
+                  for m in ce.get_anomaly_monitors()['AnomalyMonitors']:
+                      if m['MonitorName'] == MONITOR:
+                          ce.delete_anomaly_monitor(MonitorArn=m['MonitorArn'])
+
+              regions = [r['RegionName'] for r in cl('ec2', home).describe_regions()['Regions']]
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  list(pool.map(one, regions))
+              run.step('account', 'cost-anomaly', anomaly)
+              print('cleanup warnings:', run.warn)
+
+
+          def handler(event, context):
+              print(json.dumps({'RequestType': event.get('RequestType'), 'Properties': sorted(event.get('ResourceProperties', {}))}))
+              try:
+                  if event['RequestType'] == 'Delete':
+                      cleanup(event['ResourceProperties'])
+                      data = {}
+                  else:
+                      data = ensure(event['ResourceProperties'])
+                      print(json.dumps(data))
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, data, PHYS)
+              except Exception as e:
+                  traceback.print_exc()
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, PHYS, reason=str(e)[:400])
+
+  Baseline:
+    Type: Custom::Day1Baseline
+    DependsOn: [LogBucketPolicy, AlertTopicPolicy]
+    Properties:
+      ServiceToken: !GetAtt BaselineFunction.Arn
+      ServiceTimeout: 900
+      HomeRegion: !Ref AWS::Region
+      AccountId: !Ref AWS::AccountId
+      Partition: !Ref AWS::Partition
+      AdditionalRegions: !Ref AdditionalRegions
+      LogBucket: !Ref LogBucket
+      TopicArn: !Ref AlertTopic
+      AnomalyThreshold: !Ref AnomalyThresholdUSD
+      BlockS3: !Ref BlockS3PublicAccess
+      AiProtection: !Ref EnableGuardDutyAiProtection
+      DhmcRole: !Ref SessionManagerRole
+      ForwardRoleArn: !GetAtt ForwardRole.Arn
+      ReapplyToken: !Ref ReapplyToken
+
+Outputs:
+  BaselineSummary:
+    Description: 'Result per item across Regions (new = enabled by this deployment, existing = was already enabled)'
+    Value: !GetAtt Baseline.Summary
+  BaselineWarnings:
+    Description: 'Items that could not be completed, as Region/item/error code; none means everything completed'
+    Value: !GetAtt Baseline.Warnings
+  RegionsCovered:
+    Description: Number of Regions processed
+    Value: !GetAtt Baseline.Regions
+  AlertTopicArn:
+    Description: Alert topic
+    Value: !Ref AlertTopic
+  LogBucketName:
+    Description: Log bucket for CloudTrail and AWS Config
+    Value: !Ref LogBucket
+  KmsKeyArn:
+    Description: 'KMS key for CloudTrail log files, the alert topic and the function log. Kept when the stack is deleted.'
+    Value: !GetAtt BaselineKey.Arn
+  WebAclArn:
+    Condition: UseWaf
+    Description: 'ARN of the web ACL. For CloudFront, select this web ACL in the distribution settings.'
+    Value: !GetAtt WebAcl.Arn
+  BedrockPolicyArn:
+    Condition: UseBedrock
+    Description: 'Bedrock source restriction policy. Attach it to every IAM role and user that calls Bedrock.'
+    Value: !Ref BedrockSourceRestriction

@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Build and packaging output
+dist/
+*.zip
+
+# Local credentials and environment files
+.env
+.env.*
+*.pem
+.aws/
+.demo-credentials
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
+
+# Scan output and review material stay outside the repository
+scan-outputs/
