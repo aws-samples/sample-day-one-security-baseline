@@ -25,7 +25,7 @@
 
 ## 工作方式
 
-- **CloudFormation 原生资源**（位于主区域）：一个客户托管的 AWS KMS 密钥（别名 `alias/<堆栈名>`，开启自动轮换），用于加密 CloudTrail 日志文件、告警主题和函数的日志组；带邮件订阅的 Amazon SNS 主题；预算；日志存储桶及其存储桶策略；名为 `<堆栈名>-trail` 的跟踪；将 GuardDuty 高危发现发送到主题的 Amazon EventBridge 规则；Web ACL；函数使用的 Amazon CloudWatch Logs 日志组（保留 90 天）；三个 IAM 角色（默认主机管理配置、跨区域事件转发、函数）；以及按需创建的 Bedrock 限制策略。
+- **CloudFormation 原生资源**（位于主区域）：一个客户托管的 AWS KMS 密钥（别名 `alias/<堆栈名>`，开启自动轮换），用于加密 CloudTrail 日志文件、告警主题和函数的日志组；带邮件订阅的 Amazon SNS 主题；预算；日志存储桶及其存储桶策略，以及接收日志存储桶服务器访问日志的第二个存储桶；名为 `<堆栈名>-trail` 的跟踪；将 GuardDuty 高危发现发送到主题的 Amazon EventBridge 规则；Web ACL；函数使用的 Amazon CloudWatch Logs 日志组（保留 90 天）；三个 IAM 角色（默认主机管理配置、跨区域事件转发、函数）；以及按需创建的 Bedrock 限制策略。
 - **自定义资源**：由内联的 AWS Lambda 函数实现（`src/fn.py`，Python 3.13，仅在堆栈创建、更新、删除时运行）。每个账号或每个区域只能存在一份的设置可能已经存在，不适合直接声明为资源，因此由函数负责“确保开启”：缺少的开启，已有的保留。函数在全部已启用区域开启 EBS 默认加密、IMDSv2 默认值、GuardDuty 与默认主机管理配置，并在主区域以外的每个区域创建一条 EventBridge 规则，把 GuardDuty 高危发现转发到主区域的默认事件总线；在主区域及 `AdditionalRegions` 开启 AWS Config 与 Security Hub CSPM（FSBP）；在账号范围开启 S3 阻止公开访问，并创建 Cost Anomaly Detection 的告警订阅。
 - **告警路径**：GuardDuty 发现（任意区域）→ EventBridge 规则 → 主区域默认事件总线 → EventBridge 规则 → SNS 主题 → 邮件。费用异常发布到同一主题。预算告警由 AWS Budgets 直接发送邮件。
 
@@ -66,7 +66,7 @@ ebs-encryption: ok=24; imdsv2: ok=24; forward-findings: ok=23; s3-block-public: 
 1. 确认订阅邮件（主题为 `AWS Notification - Subscription Confirmation`）。确认之前，费用异常告警与 GuardDuty 告警不会送达。预算告警不需要确认。
 2. 为 root 用户启用 MFA，并确认 root 用户没有访问密钥。
 3. 启用 IAM Identity Center 并通过它登录；工作负载使用 IAM 角色，停用 IAM 用户的长期访问密钥。账号属于他人管理的组织时，见[限制](#限制)。
-4. AWS WAF 初始为 `Count` 模式，不拦截请求。将 Web ACL 关联到入口（Application Load Balancer 或 API Gateway 阶段通过 `WafResourceArn` 关联；Amazon CloudFront 在分配设置中选择该 Web ACL，其 ARN 见输出 `WebAclArn`），查看匹配情况后，以 `WafMode=Block` 更新堆栈。
+4. AWS WAF 初始为 `Count` 模式：速率限制规则与 IP 信誉、核心、PHP 规则组只计数不拦截，已知恶意输入规则组从一开始即拦截。将 Web ACL 关联到入口（Application Load Balancer 或 API Gateway 阶段通过 `WafResourceArn` 关联；Amazon CloudFront 在分配设置中选择该 Web ACL，其 ARN 见输出 `WebAclArn`），查看匹配情况后，以 `WafMode=Block` 更新堆栈。
 5. IMDSv2 默认值只对新实例生效。验证脚本会报告仍允许 IMDSv1 的现有实例数量。
 
 ## 验证
@@ -89,7 +89,7 @@ bash verify-baseline.sh ap-southeast-1      # 参数为主区域
 | `AdditionalRegions` | 空 | 还需开启 AWS Config 与 Security Hub 的其他区域，逗号分隔 |
 | `BlockS3PublicAccess` | `true` | 开启账号级 S3 阻止公开访问 |
 | `WafScope` | `REGIONAL` | `REGIONAL`（Application Load Balancer、API Gateway）、`CLOUDFRONT`（此时堆栈必须部署在 us-east-1）或 `NONE`（不创建 Web ACL） |
-| `WafMode` | `Count` | `Count` 只计数不拦截；`Block` 按规则拦截 |
+| `WafMode` | `Count` | `Count` 只计数不拦截；`Block` 按规则拦截。`AWSManagedRulesKnownBadInputsRuleSet` 在两种模式下均拦截 |
 | `WafRateLimit` | `2000` | 同一 IP 在 5 分钟内的请求数上限，最小 100 |
 | `WafPhpRules` | `false` | 加入 `AWSManagedRulesPHPRuleSet` |
 | `WafResourceArn` | 空 | 类型为 `REGIONAL` 时，要关联的 Application Load Balancer 或 API Gateway 阶段的 ARN |
@@ -104,7 +104,7 @@ Web ACL 包含：单 IP 速率规则、`AWSManagedRulesAmazonIpReputationList`�
 
 `BedrockAllowedCidrs` 或 `BedrockAllowedVpcEndpoints` 不为空时创建 Bedrock 限制策略。策略拒绝来源不在所列 IP 段或 VPC 终端节点内的 `bedrock:InvokeModel*`（涵盖 `InvokeModel` 与 `InvokeModelWithResponseStream`）；AWS 服务代为发起的调用不受限制。策略只对其附加到的角色、以及所附加用户组内的 IAM 用户生效。模板不把策略直接附加到 IAM 用户；请把调用 Bedrock 的用户放入用户组。
 
-堆栈输出：`BaselineSummary`、`BaselineWarnings`、`RegionsCovered`、`AlertTopicArn`、`LogBucketName`、`KmsKeyArn`，以及适用时的 `WebAclArn`、`BedrockPolicyArn`。
+堆栈输出：`BaselineSummary`、`BaselineWarnings`、`RegionsCovered`、`AlertTopicArn`、`LogBucketName`、`AccessLogBucketName`、`KmsKeyArn`，以及适用时的 `WebAclArn`、`BedrockPolicyArn`。
 
 ## 对现有配置的处理
 
@@ -148,11 +148,11 @@ aws cloudformation wait stack-delete-complete --stack-name day1-security-baselin
 
 | 随堆栈移除 | 删除后保留 |
 |---|---|
-| 告警主题与邮件订阅、预算、费用异常告警订阅（以及由本堆栈创建的异常监控）、跟踪、Web ACL 及其关联、GuardDuty 告警规则与其他区域的转发规则、Bedrock 限制策略、默认主机管理配置（恢复为未配置）、密钥别名、函数的日志组、IAM 角色与 Lambda 函数 | GuardDuty 检测器、AWS Config 记录器、Security Hub、账号级 S3 阻止公开访问、EBS 默认加密、IMDSv2 默认值、日志存储桶及其中的日志、KMS 密钥 |
+| 告警主题与邮件订阅、预算、费用异常告警订阅（以及由本堆栈创建的异常监控）、跟踪、Web ACL 及其关联、GuardDuty 告警规则与其他区域的转发规则、Bedrock 限制策略、默认主机管理配置（恢复为未配置）、密钥别名、函数的日志组、IAM 角色与 Lambda 函数 | GuardDuty 检测器、AWS Config 记录器、Security Hub、账号级 S3 阻止公开访问、EBS 默认加密、IMDSv2 默认值、日志存储桶及其中的日志、访问日志存储桶、两个存储桶的存储桶策略、KMS 密钥 |
 
 删除跟踪后 GuardDuty 会生成一条低严重级别的发现 `Stealth:IAMUser/CloudTrailLoggingDisabled`，属于预期结果。
 
-KMS 密钥是有意保留的：保留下来的日志存储桶中的 CloudTrail 日志文件以该密钥加密，没有密钥就无法读取。密钥在删除之前持续计费，之后创建的堆栈会使用新的密钥。删除堆栈前记下输出 `KmsKeyArn` 与 `LogBucketName`。不再需要这些日志时，清空日志存储桶（包括全部对象版本）并删除，然后计划删除密钥：
+KMS 密钥是有意保留的：保留下来的日志存储桶中的 CloudTrail 日志文件以该密钥加密，没有密钥就无法读取。密钥在删除之前持续计费，之后创建的堆栈会使用新的密钥。删除堆栈前记下输出 `KmsKeyArn`、`LogBucketName` 与 `AccessLogBucketName`。不再需要这些日志时，清空两个存储桶（包括全部对象版本）并删除，然后计划删除密钥：
 
 ```bash
 aws kms schedule-key-deletion --key-id <密钥 ID 或 KmsKeyArn> --pending-window-in-days 7
@@ -184,6 +184,7 @@ aws ec2 modify-instance-metadata-defaults --region <region> --http-tokens no-pre
 |---|---|
 | AWS Budgets、Cost Anomaly Detection | 本用法不单独计费 |
 | CloudTrail | 每个区域的第一份管理事件副本免费；日志存储按 Amazon S3 计费 |
+| Amazon S3 | 日志存储桶，以及访问日志存储桶中的服务器访问日志：按存储量与请求计费 |
 | AWS Config | 按记录的配置项数量计费 |
 | GuardDuty | 每个区域 30 天试用，之后按分析的事件与日志量计费 |
 | Security Hub CSPM | 30 天试用，之后按安全检查次数计费 |
@@ -201,7 +202,7 @@ aws ec2 modify-instance-metadata-defaults --region <region> --http-tokens no-pre
 - **IAM Identity Center 与 root 用户 MFA 需手工完成。** 用于 AWS 账号访问的 IAM Identity Center 需在组织的管理账号中开启，或由委派管理员账号管理。账号属于他人管理的组织时（例如由代付方持有管理账号），需先与管理账号的持有方确认。
 - 未启用的**可选区域**不会被处理。启用新区域后，以新的 `ReapplyToken` 更新堆栈。
 - **AWS 中国区域与 AWS GovCloud (US)** 未经测试。
-- **未在真实部署中验证的路径**：已附加策略的用户组内的 IAM 用户发起 Bedrock 调用（测试账号没有 IAM 用户；策略附加到用户组已检查，同一份策略文档已用角色测试）；在从未打开过 Cost Explorer 的全新账号中部署；通过控制台创建堆栈。`aws guardduty delete-detector` 已执行，但在测试账号中被组织策略拒绝。未观察到真实的费用异常告警经加密主题送达；服务返回的订阅状态为已确认。
+- **未在真实部署中验证的路径**：已附加策略的用户组内的 IAM 用户发起 Bedrock 调用（测试账号没有 IAM 用户；策略附加到用户组已检查，同一份策略文档已用角色测试）；Web ACL 实际拦截一次请求（只读取了规则配置，未发送恶意请求）；在从未打开过 Cost Explorer 的全新账号中部署；通过控制台创建堆栈。`aws guardduty delete-detector` 已执行，但在测试账号中被组织策略拒绝。未观察到真实的费用异常告警经加密主题送达；服务返回的订阅状态为已确认。
 - 主区域以外的区域出现问题（例如组织策略在该区域拒绝某项操作）不会导致堆栈失败，问题记录在 `BaselineWarnings` 中。
 
 ## 故障处理
@@ -225,14 +226,18 @@ aws ec2 modify-instance-metadata-defaults --region <region> --http-tokens no-pre
 
 模板 1.1 版于 2026-11-22 在相同环境中再次部署：创建、两次更新、删除。已检查：跟踪使用该密钥记录，日志文件以该密钥做 SSE-KMS 加密；主题已加密，主区域与其他区域示例发现的告警仍能送达；Cost Anomaly Detection 订阅状态为已确认；函数向其加密的日志组写入日志；通过 `WafResourceArn` 将 Web ACL 关联到一个内部 Application Load Balancer；在私有子网中启动一台没有实例配置文件、没有公网 IP 的实例，实例要求 IMDSv2（IMDSv1 请求返回 401），根卷已加密，并通过模板创建的角色注册到 Systems Manager、执行了一条命令；删除堆栈时移除了转发规则、重置了服务设置、移除了告警订阅，并保留了密钥与日志存储桶。
 
-模板 1.2 版（即当前版本）将参数 `BedrockAttachUsers` 替换为 `BedrockAttachGroups`，于 2026-11-22 在相同环境中部署，参数为 `CreateCloudTrail=false`、`EnableGuardDutyAiProtection=true`、一个允许的 IP 段和一个 IAM 用户组：创建、两次更新（移除用户组；重新加入用户组并增加第二个 IP 段）、删除。已检查：创建后策略已附加到用户组，两次更新分别解除和重新附加，删除堆栈时解除；GuardDuty AI Protection 在 18 个区域由关闭变为开启，另 6 个区域原已开启；未创建跟踪；验证脚本报告第 2–5、7、8 项通过。
+模板 1.2 版将参数 `BedrockAttachUsers` 替换为 `BedrockAttachGroups`，于 2026-11-22 在相同环境中部署，参数为 `CreateCloudTrail=false`、`EnableGuardDutyAiProtection=true`、一个允许的 IP 段和一个 IAM 用户组：创建、两次更新（移除用户组；重新加入用户组并增加第二个 IP 段）、删除。已检查：创建后策略已附加到用户组，两次更新分别解除和重新附加，删除堆栈时解除；GuardDuty AI Protection 在 18 个区域由关闭变为开启，另 6 个区域原已开启；未创建跟踪；验证脚本报告第 2–5、7、8 项通过。
+
+模板 1.3 版（即当前版本）为日志存储桶开启服务器访问日志（新增第二个存储桶，输出 `AccessLogBucketName`），`AWSManagedRulesKnownBadInputsRuleSet` 在两种模式下均拦截，删除堆栈时两个存储桶的存储桶策略一并保留。该版本于 2026-11-23 在相同环境中部署，参数为 `CreateCloudTrail=false`：创建、一次更新（`WafMode=Block` 并开启 PHP 规则组）、删除。已检查：日志存储桶的访问日志指向访问日志存储桶，首批访问日志对象在首次请求约 40 分钟后到达，以 SSE-S3 加密；`Count` 模式下已知恶意输入规则组为拦截、其余规则为计数，`Block` 模式下全部规则为拦截（依据 Web ACL 的配置读取结果，未发送恶意请求验证）；删除堆栈后两个存储桶及其存储桶策略仍然存在，访问日志配置仍然有效。
 
 ## 安全
 
 - Lambda 函数没有网络监听端口，只在堆栈操作时由 CloudFormation 调用。其角色只有一份内联策略，列出明确的操作，不附加 AWS 托管策略。`Resource: "*"` 只用于不支持资源级权限的账号级设置与服务开启类操作，以及四个只读的列表调用（`config:DescribeConfigurationRecorders`、`config:DescribeConfigurationRecorderStatus`、`ce:GetAnomalyMonitors`、`ce:GetAnomalySubscriptions`）。其余操作均限定了资源：本账号的 GuardDuty 检测器、Security Hub 的 hub、AWS Config 记录器、唯一的一项 Systems Manager 服务设置、Cost Anomaly Detection 的监控与订阅、转发规则名称、`aws-service-role/` 路径下四个指定服务的服务关联角色创建、`iam:PassRole` 的三个角色 ARN，以及函数自己的日志组。
 - 三个角色的信任策略只允许各自的服务主体（`lambda.amazonaws.com`、`events.amazonaws.com`、`ssm.amazonaws.com`），并带有 `aws:SourceAccount` 条件。
 - KMS 密钥开启自动轮换。密钥策略允许：账号通过 IAM 管理该密钥；CloudTrail 只为本堆栈的跟踪使用（`aws:SourceArn` 加 CloudTrail 加密上下文）；Cost Anomaly Detection 只在代表本账号时使用（`aws:SourceAccount`）；CloudWatch Logs 只用于名称以堆栈名开头的日志组。EventBridge 的语句不带条件：EventBridge 文档给出的加密主题密钥策略语句不带条件，模板与其一致。
-- 日志存储桶阻止公开访问、强制 TLS、启用版本控制与加密，只接受本堆栈的跟踪（`aws:SourceArn`）与同一账号的 AWS Config（`aws:SourceAccount`）写入。其中的 CloudTrail 日志文件以该 KMS 密钥加密。删除堆栈时保留。
+- 日志存储桶阻止公开访问、强制 TLS、启用版本控制与加密，只接受本堆栈的跟踪（`aws:SourceArn`）与同一账号的 AWS Config（`aws:SourceAccount`）写入。其中的 CloudTrail 日志文件以该 KMS 密钥加密。删除堆栈时，存储桶及其存储桶策略一并保留，强制 TLS 的规则继续生效。
+- 日志存储桶已开启服务器访问日志。访问日志写入第二个存储桶，该存储桶具有相同的保护（阻止公开访问、强制 TLS、启用版本控制、SSE-S3 加密，删除堆栈时连同存储桶策略一并保留），只接受代表本账号的 Amazon S3 日志服务写入（`aws:SourceAccount`）。该存储桶是日志链的末端，自身不再开启访问日志。
+- Web ACL 中的 `AWSManagedRulesKnownBadInputsRuleSet` 始终拦截，其余规则由 `WafMode` 决定。
 - 告警主题以该 KMS 密钥加密，只接受同一账号的 EventBridge 与 Cost Anomaly Detection 发布的消息。告警邮件包含发现类型、严重级别、账号 ID、区域、时间、标题和发现 ID。
 - 函数的日志组以该 KMS 密钥加密，日志保留 90 天。函数记录请求类型、资源属性的名称、执行结果摘要和错误信息。
 - 仓库中不包含凭证、账号 ID 或端点。

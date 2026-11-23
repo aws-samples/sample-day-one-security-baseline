@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Day-1 security baseline for a single AWS account, v1.2 - turns on the eight default-on security settings in one deployment
+Description: Day-1 security baseline for a single AWS account, v1.3 - turns on the eight default-on security settings in one deployment
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -82,7 +82,7 @@ Parameters:
     Type: String
     Default: Count
     AllowedValues: [Count, Block]
-    Description: 'Count only counts matching requests and blocks nothing, for observation before go-live. Change to Block after confirming that legitimate requests are not matched.'
+    Description: 'Count only counts the requests matched by the rate limit, IP reputation, core and PHP rules, for observation before go-live; change to Block after confirming that legitimate requests are not matched. The known bad inputs rule group blocks in both modes.'
   WafRateLimit:
     Type: Number
     Default: 2000
@@ -253,12 +253,74 @@ Resources:
         - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE}
           Subscribers: [{SubscriptionType: EMAIL, Address: !Ref NotificationEmail}]
 
-  # ---------- 3 Audit: log bucket and CloudTrail (AWS Config is enabled by BaselineFunction) ----------
-  LogBucket:
+  # ---------- 3 Audit: log buckets and CloudTrail (AWS Config is enabled by BaselineFunction) ----------
+  # Receives the server access logs of LogBucket. It is the end of the logging chain, so it has no access logging itself.
+  AccessLogBucket:
     Type: AWS::S3::Bucket
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: Destination bucket for server access logs. Logging it to itself or to a third bucket would only move the question.
+      cfn_nag:
+        rules_to_suppress:
+          - id: W35
+            reason: Destination bucket for server access logs. Logging it to itself or to a third bucket would only move the question.
     Properties:
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-access-logs
+            Status: Enabled
+            ExpirationInDays: !Ref LogRetentionDays
+            NoncurrentVersionExpiration: {NoncurrentDays: 30}
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 7}
+
+  AccessLogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain          # stays with the retained bucket: TLS-only access and log delivery keep working after the stack is deleted
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref AccessLogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt AccessLogBucket.Arn, !Sub '${AccessLogBucket.Arn}/*']
+            Condition:
+              Bool: {aws:SecureTransport: 'false'}
+          - Sid: S3ServerAccessLogsWrite
+            Effect: Allow
+            Principal: {Service: logging.s3.amazonaws.com}
+            Action: s3:PutObject
+            Resource: !Sub '${AccessLogBucket.Arn}/log-bucket/*'
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+
+  LogBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: AccessLogBucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogBucket
+        LogFilePrefix: log-bucket/
       OwnershipControls:
         Rules: [{ObjectOwnership: BucketOwnerEnforced}]
       PublicAccessBlockConfiguration:
@@ -280,6 +342,8 @@ Resources:
 
   LogBucketPolicy:
     Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain          # stays with the retained bucket: TLS-only access and log delivery keep working after the stack is deleted
+    UpdateReplacePolicy: Retain
     Properties:
       Bucket: !Ref LogBucket
       PolicyDocument:
@@ -415,9 +479,10 @@ Resources:
           Statement:
             ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesAmazonIpReputationList}
           VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-ip-reputation}
+        # Always enforced, whatever WafMode says: these rules match requests that are known to be malicious (Log4j lookups among them).
         - Name: aws-known-bad-inputs
           Priority: 2
-          OverrideAction: !If [WafBlock, {None: {}}, {Count: {}}]
+          OverrideAction: {None: {}}
           Statement:
             ManagedRuleGroupStatement: {VendorName: AWS, Name: AWSManagedRulesKnownBadInputsRuleSet}
           VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-known-bad-inputs}
@@ -908,6 +973,9 @@ Outputs:
   LogBucketName:
     Description: Log bucket for CloudTrail and AWS Config
     Value: !Ref LogBucket
+  AccessLogBucketName:
+    Description: 'Bucket with the server access logs of the log bucket. Kept when the stack is deleted.'
+    Value: !Ref AccessLogBucket
   KmsKeyArn:
     Description: 'KMS key for CloudTrail log files, the alert topic and the function log. Kept when the stack is deleted.'
     Value: !GetAtt BaselineKey.Arn
@@ -917,5 +985,5 @@ Outputs:
     Value: !GetAtt WebAcl.Arn
   BedrockPolicyArn:
     Condition: UseBedrock
-    Description: 'Bedrock source restriction policy. Attach it to every IAM role and user that calls Bedrock.'
+    Description: 'Bedrock source restriction policy. Attach it to every IAM role that calls Bedrock and to every IAM group whose users call Bedrock.'
     Value: !Ref BedrockSourceRestriction

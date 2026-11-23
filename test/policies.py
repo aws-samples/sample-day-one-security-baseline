@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = cfn_yaml.load(os.path.join(HERE, '..', 'day1-security-baseline.yaml'))
 ACCT, REGION = '123456789012', 'us-east-1'  # placeholders, not a real account
 ARN = {'LogBucket': 'arn:aws:s3:::day1-logbucket-example',
+       'AccessLogBucket': 'arn:aws:s3:::day1-accesslogbucket-example',
        'SessionManagerRole': f'arn:aws:iam::{ACCT}:role/day1-SessionManagerRole-EXAMPLE',
        'ForwardRole': f'arn:aws:iam::{ACCT}:role/day1-ForwardRole-EXAMPLE',
        'BaselineFunctionLogGroup': f'arn:aws:logs:{REGION}:{ACCT}:log-group:day1-BaselineFunctionLogGroup-EXAMPLE:*',
@@ -78,6 +79,8 @@ def documents():
         yield f'BedrockSourceRestriction ({label})', 'IDENTITY_POLICY', None, doc
     yield ('LogBucketPolicy', 'RESOURCE_POLICY', 'AWS::S3::Bucket',
            render(res['LogBucketPolicy']['Properties']['PolicyDocument']))
+    yield ('AccessLogBucketPolicy', 'RESOURCE_POLICY', 'AWS::S3::Bucket',
+           render(res['AccessLogBucketPolicy']['Properties']['PolicyDocument']))
     # KMS keys and SNS topics are not among the resource types ValidatePolicy knows; validated as generic resource policies
     yield ('BaselineKey key policy', 'RESOURCE_POLICY', None,
            render(res['BaselineKey']['Properties']['KeyPolicy']))
