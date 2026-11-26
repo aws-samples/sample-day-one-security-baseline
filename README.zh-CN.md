@@ -19,7 +19,7 @@
 | 7 | Session Manager、IMDSv2 | 开启默认主机管理配置；账号默认要求新实例使用 IMDSv2 | 全部已启用区域 |
 | 8 | Amazon S3 阻止公开访问、Amazon EBS 默认加密 | 开启账号级阻止公开访问的全部四项设置；开启 EBS 默认加密 | 账号；全部已启用区域 |
 
-使用 Amazon Bedrock 的账号可选两项加项：GuardDuty AI Protection，以及一个 IAM 托管策略，拒绝来自指定出口 IP 段与 VPC 终端节点之外的模型调用。
+使用 Amazon Bedrock 的账号可选两项加项：GuardDuty AI Protection，以及一个 IAM 托管策略，拒绝来源不在指定出口 IP 段与 VPC 终端节点内的 `bedrock:InvokeModel` 与 `bedrock:InvokeModelWithResponseStream` 两个操作。其他运行模型的方式不受该策略限制，未覆盖的操作见[参数](#参数)一节。
 
 **主区域**指堆栈所在的区域。每个账号部署一个堆栈。
 
@@ -102,7 +102,21 @@ bash verify-baseline.sh ap-southeast-1      # 参数为主区域
 
 Web ACL 包含：单 IP 速率规则、`AWSManagedRulesAmazonIpReputationList`、`AWSManagedRulesKnownBadInputsRuleSet`、`AWSManagedRulesCommonRuleSet`，以及可选的 `AWSManagedRulesPHPRuleSet`。
 
-`BedrockAllowedCidrs` 或 `BedrockAllowedVpcEndpoints` 不为空时创建 Bedrock 限制策略。策略拒绝来源不在所列 IP 段或 VPC 终端节点内的 `bedrock:InvokeModel*`（涵盖 `InvokeModel` 与 `InvokeModelWithResponseStream`）；AWS 服务代为发起的调用不受限制。策略只对其附加到的角色、以及所附加用户组内的 IAM 用户生效。模板不把策略直接附加到 IAM 用户；请把调用 Bedrock 的用户放入用户组。
+`BedrockAllowedCidrs` 或 `BedrockAllowedVpcEndpoints` 不为空时创建 Bedrock 限制策略。策略只拒绝两个操作：`bedrock:InvokeModel` 与 `bedrock:InvokeModelWithResponseStream`（策略中写作 `bedrock:InvokeModel*`），条件是请求来源不在所列 IP 段或 VPC 终端节点内。`InvokeModel`、`Converse` 两个 API 及其流式形式由这两个操作授权。AWS 服务代为发起的调用不受限制。策略只对其附加到的角色、以及所附加用户组内的 IAM 用户生效。模板不把策略直接附加到 IAM 用户；请把调用 Bedrock 的用户放入用户组。
+
+该策略**不**拒绝其他运行模型或发起推理的操作。Service Authorization Reference 中这类操作包括：
+
+| 功能 | 未被拒绝的操作 |
+|---|---|
+| 批量推理 | `bedrock:CreateModelInvocationJob` |
+| Amazon Bedrock Agents | `bedrock:InvokeAgent`、`bedrock:InvokeInlineAgent` |
+| Amazon Bedrock Flows | `bedrock:InvokeFlow`、`bedrock:StartFlowExecution` |
+| Amazon Bedrock 知识库 | `bedrock:RetrieveAndGenerate`、`bedrock:Rerank` |
+| Amazon Bedrock Data Automation | `bedrock:InvokeDataAutomation`、`bedrock:InvokeDataAutomationAsync` |
+| 评估与定制任务 | `bedrock:CreateEvaluationJob`、`bedrock:CreateModelCustomizationJob` |
+| 独立的 `bedrock-mantle` 服务 | `bedrock-mantle:CreateInference` |
+
+以上并非完整清单，新的操作会不断增加。不要把该策略当作唯一的控制手段：只给调用 Bedrock 的身份授予其需要的操作，使上述操作本来就不被允许，或为它们另行添加拒绝语句。
 
 堆栈输出：`BaselineSummary`、`BaselineWarnings`、`RegionsCovered`、`AlertTopicArn`、`LogBucketName`、`AccessLogBucketName`、`KmsKeyArn`，以及适用时的 `WebAclArn`、`BedrockPolicyArn`。
 

@@ -19,7 +19,7 @@ A sample AWS CloudFormation template that turns on a set of day-one security set
 | 7 | Session Manager + IMDSv2 | Default Host Management Configuration; account default that requires IMDSv2 for new instances. | Every enabled Region |
 | 8 | Amazon S3 Block Public Access + Amazon EBS encryption by default | All four account-level Block Public Access settings; EBS encryption by default. | Account / every enabled Region |
 
-Optional add-ons for accounts that call Amazon Bedrock: GuardDuty AI Protection, and an IAM managed policy that denies model invocation from outside listed source IP ranges or VPC endpoints.
+Optional add-ons for accounts that call Amazon Bedrock: GuardDuty AI Protection, and an IAM managed policy that denies the actions `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` from outside listed source IP ranges or VPC endpoints. It does not restrict other ways of running a model; the actions it does not cover are listed under [Parameters](#parameters).
 
 The **home Region** is the Region of the stack. Deploy one stack per account.
 
@@ -102,7 +102,21 @@ The script only reads configuration. It prints `[PASS]`, `[TODO]` or `[REVIEW]` 
 
 The web ACL contains: a per-IP rate-based rule, `AWSManagedRulesAmazonIpReputationList`, `AWSManagedRulesKnownBadInputsRuleSet`, `AWSManagedRulesCommonRuleSet` and, optionally, `AWSManagedRulesPHPRuleSet`.
 
-The Bedrock restriction policy is created when `BedrockAllowedCidrs` or `BedrockAllowedVpcEndpoints` is not empty. It denies `bedrock:InvokeModel*` (which covers `InvokeModel` and `InvokeModelWithResponseStream`) unless the request comes from a listed IP range or VPC endpoint; calls made by an AWS service on your behalf are not restricted. It only affects the roles it is attached to and the IAM users in the groups it is attached to. The template does not attach the policy to IAM users directly; put the users that call Bedrock into a group.
+The Bedrock restriction policy is created when `BedrockAllowedCidrs` or `BedrockAllowedVpcEndpoints` is not empty. It denies exactly two actions, `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` (written as `bedrock:InvokeModel*` in the policy), unless the request comes from a listed IP range or VPC endpoint. These two actions authorize the `InvokeModel` and `Converse` API operations and their streaming forms. Calls made by an AWS service on your behalf are not restricted. It only affects the roles it is attached to and the IAM users in the groups it is attached to. The template does not attach the policy to IAM users directly; put the users that call Bedrock into a group.
+
+The policy does **not** deny the other actions that run a model or start inference. In the Service Authorization Reference these include:
+
+| Feature | Actions that are not denied |
+|---|---|
+| Batch inference | `bedrock:CreateModelInvocationJob` |
+| Amazon Bedrock Agents | `bedrock:InvokeAgent`, `bedrock:InvokeInlineAgent` |
+| Amazon Bedrock Flows | `bedrock:InvokeFlow`, `bedrock:StartFlowExecution` |
+| Amazon Bedrock Knowledge Bases | `bedrock:RetrieveAndGenerate`, `bedrock:Rerank` |
+| Amazon Bedrock Data Automation | `bedrock:InvokeDataAutomation`, `bedrock:InvokeDataAutomationAsync` |
+| Evaluation and customization jobs | `bedrock:CreateEvaluationJob`, `bedrock:CreateModelCustomizationJob` |
+| The separate `bedrock-mantle` service | `bedrock-mantle:CreateInference` |
+
+The list is not exhaustive, and new actions are added over time. Do not treat this policy as the only control: grant the identities that call Bedrock only the actions they need, so that the actions above are not allowed in the first place, or add your own deny statements for them.
 
 Stack outputs: `BaselineSummary`, `BaselineWarnings`, `RegionsCovered`, `AlertTopicArn`, `LogBucketName`, `AccessLogBucketName`, `KmsKeyArn`, and, when applicable, `WebAclArn` and `BedrockPolicyArn`.
 
