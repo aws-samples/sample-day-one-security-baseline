@@ -128,7 +128,7 @@ Stack outputs: `BaselineSummary`, `BaselineWarnings`, `RegionsCovered`, `AlertTo
 | AWS Config | A recorder that is recording is left alone; a stopped recorder is started. |
 | Security Hub | Already enabled Regions are left alone; FSBP is enabled if it is not. |
 | Cost Anomaly Detection | An existing AWS-services monitor is reused; only the alert subscription is added. |
-| Default Host Management Configuration | Regions where you already configured your own role keep it. It applies to instances with SSM Agent 3.2.582.0 or later that use IMDSv2. |
+| Default Host Management Configuration | Regions where you already configured your own role keep it. It applies to instances with SSM Agent 3.2.582.0 or later that use IMDSv2. Such instances become managed nodes without an instance profile: principals in the account that hold Session Manager or Run Command permissions (for example `ssm:StartSession`, `ssm:SendCommand`) can then open sessions on them and run commands on them. Review who holds these permissions. |
 | CloudTrail | With `CreateCloudTrail=true` a new trail is created. A second multi-Region trail records management events twice and is charged. |
 | S3 Block Public Access | Once on, no bucket or object in the account can be public, including buckets that were public before. |
 | EBS encryption by default | Applies to volumes created afterwards, with the AWS managed key `aws/ebs`. Existing volumes are unchanged. |
@@ -162,7 +162,7 @@ Deleting the stack does **not** turn the security services and account settings 
 
 | Removed with the stack | Stays after deletion |
 |---|---|
-| Alert topic and e-mail subscription, budget, cost anomaly alert subscription (and the anomaly monitor, if this stack created it), trail, web ACL and its association, GuardDuty alert rule and the forwarding rules in other Regions, Bedrock restriction policy, Default Host Management Configuration (reset to not configured), the key alias, the function's log group, the IAM roles and the Lambda function | GuardDuty detectors, AWS Config recorders, Security Hub, account-level S3 Block Public Access, EBS encryption by default, the IMDSv2 default, the log bucket and its logs, the access log bucket, the bucket policies of both buckets, the KMS key |
+| Alert topic and e-mail subscription, budget, cost anomaly alert subscription (and the anomaly monitor, if this stack created it), trail, web ACL and its association, GuardDuty alert rule and the forwarding rules in other Regions, Bedrock restriction policy, Default Host Management Configuration (reset to not configured), the key alias, the function's log group, the IAM roles and the Lambda function | GuardDuty detectors, AWS Config recorders, Security Hub, account-level S3 Block Public Access, EBS encryption by default, the IMDSv2 default, the log bucket and its logs, the access log bucket, the bucket policies of both buckets, the KMS key, GuardDuty AI Protection (when the stack turned it on), and the service-linked roles that were created when the services were enabled (`AWSServiceRoleForConfig`, `AWSServiceRoleForSecurityHub` and the GuardDuty service-linked roles) |
 
 Deleting the trail produces a low-severity GuardDuty finding `Stealth:IAMUser/CloudTrailLoggingDisabled`; that is expected.
 
@@ -184,12 +184,22 @@ aws configservice stop-configuration-recorder --region <region> --configuration-
 aws configservice delete-delivery-channel --region <region> --delivery-channel-name default
 aws configservice delete-configuration-recorder --region <region> --configuration-recorder-name default
 
+# GuardDuty AI Protection only (keeps the detector)
+aws guardduty update-detector --region <region> --detector-id <detector-id> --features Name=AI_PROTECTION,Status=DISABLED
+
 # GuardDuty
 aws guardduty delete-detector --region <region> --detector-id <detector-id>
 
 # EBS encryption by default and the IMDSv2 default
 aws ec2 disable-ebs-encryption-by-default --region <region>
 aws ec2 modify-instance-metadata-defaults --region <region> --http-tokens no-preference
+```
+
+Service-linked roles are global. Delete them only after the service is off in every Region (for Security Hub: after its AWS Config rules are gone):
+
+```bash
+aws iam delete-service-linked-role --role-name AWSServiceRoleForSecurityHub
+aws iam delete-service-linked-role --role-name AWSServiceRoleForConfig
 ```
 
 ## Cost
@@ -217,6 +227,7 @@ See the pricing page of each service for current prices.
 - **Opt-in Regions** that are not enabled are not touched. After enabling a Region, update the stack with a new `ReapplyToken`.
 - **AWS China Regions and AWS GovCloud (US)** were not tested.
 - **Not exercised in a real deployment**: a Bedrock call by an IAM user in an attached group (the test account has no IAM users; the attachment to the group was checked, and the same policy document was tested with a role), a request actually blocked by the web ACL (the rule configuration was read back, no malicious request was sent), deployment in a brand-new account where Cost Explorer has never been opened, and creating the stack from the console. `aws guardduty delete-detector` was issued but denied by an organization policy in the test account. Delivery of a real cost anomaly alert through the encrypted topic was not observed; the service reported the subscription as confirmed.
+- **AWS WAF logging is not configured.** The web ACL keeps sampled requests for three hours. To keep full request logs, for example while you review `Count` matches before switching to `Block`, add a logging configuration to the web ACL; the name of the log destination has to start with `aws-waf-logs-`. See [Logging AWS WAF protection pack (web ACL) traffic](https://docs.aws.amazon.com/waf/latest/developerguide/logging.html).
 - A problem in a Region other than the home Region (for example an organization policy that denies an action there) does not fail the stack; it is reported in `BaselineWarnings`.
 
 ## Troubleshooting
@@ -246,10 +257,12 @@ Version 1.3 (this version) adds server access logging for the log bucket (a seco
 
 ## Security
 
+Security is a shared responsibility between AWS and you; see the [AWS Shared Responsibility Model](https://aws.amazon.com/compliance/shared-responsibility-model/). This sample turns on a starting set of controls in one account. Reviewing the findings and alerts, access management, and the security of your workloads remain your responsibility.
+
 - The Lambda function has no network listener and is invoked only by CloudFormation during stack operations. Its role has one inline policy with explicit actions and no AWS managed policy. `Resource: "*"` is used only for the account-level and enablement actions that do not support resource-level permissions and for four read-only list calls (`config:DescribeConfigurationRecorders`, `config:DescribeConfigurationRecorderStatus`, `ce:GetAnomalyMonitors`, `ce:GetAnomalySubscriptions`). Everything else is scoped: GuardDuty detectors of the account, the Security Hub hub, AWS Config recorders, the one Systems Manager service setting, Cost Anomaly Detection monitors and subscriptions, the forwarding rule name, service-linked role creation under `aws-service-role/` for four named services, `iam:PassRole` for three role ARNs, and the function's own log group.
 - The trust policies of the three roles allow only their service principal (`lambda.amazonaws.com`, `events.amazonaws.com`, `ssm.amazonaws.com`) and carry an `aws:SourceAccount` condition.
 - The KMS key has automatic rotation on. Its key policy lets the account administer it through IAM, CloudTrail use it only for this stack's trail (`aws:SourceArn` plus the CloudTrail encryption context), Cost Anomaly Detection only on behalf of this account (`aws:SourceAccount`) and CloudWatch Logs only for log groups whose name starts with the stack name. The statement for EventBridge has no condition: the EventBridge documentation gives the key policy statement for encrypted topics without conditions, and the template follows it.
-- The log bucket blocks public access, enforces TLS, is versioned and encrypted, and accepts writes only from this stack's trail (`aws:SourceArn`) and from AWS Config of the same account (`aws:SourceAccount`). CloudTrail log files in it are encrypted with the KMS key. The bucket and its bucket policy are retained when the stack is deleted, so the TLS-only rule keeps applying.
+- The log bucket blocks public access, enforces TLS, is versioned and encrypted. Its bucket policy grants write access to two services only: CloudTrail for this stack's trail (`aws:SourceArn`) and AWS Config of the same account (`aws:SourceAccount`). The policy has no explicit deny for other writers, so IAM principals of the account whose own policies allow `s3:PutObject` or `s3:DeleteObject` on the bucket can still add or delete objects; restrict those permissions in your IAM policies. Versioning keeps earlier object versions, and CloudTrail log file validation shows whether a log file was changed or deleted. CloudTrail log files in it are encrypted with the KMS key. The bucket and its bucket policy are retained when the stack is deleted, so the TLS-only rule keeps applying.
 - Server access logging is on for the log bucket. The access logs go to a second bucket with the same protections (no public access, TLS only, versioned, encrypted with SSE-S3, retained together with its bucket policy); only the Amazon S3 logging service acting for this account can write to it (`aws:SourceAccount`). That bucket is the end of the logging chain and has no access logging of its own.
 - In the web ACL, `AWSManagedRulesKnownBadInputsRuleSet` always blocks; the other rules follow `WafMode`.
 - The alert topic is encrypted with the KMS key and accepts messages only from EventBridge and Cost Anomaly Detection of the same account. Alert e-mails contain finding type, severity, account ID, Region, time, title and finding ID.
