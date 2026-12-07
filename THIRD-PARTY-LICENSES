@@ -4,8 +4,7 @@ images, fonts, datasets or model weights.
 Runtime dependency (not distributed with this repository)
 ----------------------------------------------------------
 The AWS Lambda function in the template (src/fn.py, inlined into day1-security-baseline.yaml)
-uses boto3 and botocore as provided by the AWS Lambda Python runtime, and the cfnresponse
-module that AWS CloudFormation supplies for inline functions.
+uses boto3 and botocore as provided by the AWS Lambda Python runtime.
 
   boto3      Apache License 2.0   https://github.com/boto/boto3
   botocore   Apache License 2.0   https://github.com/boto/botocore

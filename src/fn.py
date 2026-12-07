@@ -1,12 +1,14 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
+import http.client
 import json
+import os
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
 import boto3
-import cfnresponse
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
@@ -19,6 +21,10 @@ SUBSCRIPTION = 'day1-baseline-anomaly'
 FSBP = 'standards/aws-foundational-security-best-practices/v/1.0.0'
 SEVERITY = {'source': ['aws.guardduty'], 'detail-type': ['GuardDuty Finding'],
             'detail': {'severity': [{'numeric': ['>=', 7]}]}}
+
+
+class Reported(Exception):
+    """An error whose message is safe to show in the stack events."""
 
 
 def cl(service, region):
@@ -195,7 +201,7 @@ def ensure(p):
     full = [home] + [r for r in p.get('AdditionalRegions', []) if r and r != home]
     unknown = [r for r in full if r not in regions]
     if unknown:
-        raise ValueError('AdditionalRegions not enabled in this account: ' + ','.join(unknown))
+        raise Reported('AdditionalRegions not enabled in this account: ' + ','.join(unknown)[:200])
 
     if p.get('BlockS3') == 'true':
         run.step('account', 's3-block-public', s3_block_public, p)
@@ -221,7 +227,7 @@ def ensure(p):
     soft = ('cost-anomaly', 'ai-protection')  # reported under Warnings, never fail the stack
     fatal = [w for w in run.warn if w[0] in (home, 'account') and w[1] not in soft]
     if fatal:
-        raise RuntimeError('Failed: ' + '; '.join('/'.join(w) for w in fatal)[:800])
+        raise Reported('Failed: ' + '; '.join('/'.join(w) for w in fatal)[:300])
     names = ('guardduty', 'ai-protection', 'security-hub', 'config', 'session-manager', 'ebs-encryption', 'imdsv2',
              'forward-findings', 's3-block-public', 'cost-anomaly')
     return {'Regions': str(len(regions)),
@@ -269,16 +275,69 @@ def cleanup(p):
     print('cleanup warnings:', run.warn)
 
 
-def handler(event, context):
-    print(json.dumps({'RequestType': event.get('RequestType'), 'Properties': sorted(event.get('ResourceProperties', {}))}))
+def trusted(event, context):
+    """Returns the properties to work with. Names of resources, the account, the partition and the home
+    Region come from the function's own configuration, never from the event. The event is accepted only
+    for this stack and only while CloudFormation is running an operation on it."""
+    env, arn = os.environ, context.invoked_function_arn.split(':')
+    own = {'Partition': arn[1], 'HomeRegion': arn[3], 'AccountId': arn[4], 'TopicArn': env['TOPIC_ARN'],
+           'LogBucket': env['LOG_BUCKET'], 'DhmcRole': env['DHMC_ROLE'], 'ForwardRoleArn': env['FORWARD_ROLE_ARN']}
+    given = event.get('ResourceProperties') or {}
+    response_url(event)
+    if event.get('RequestType') not in ('Create', 'Update', 'Delete') or event.get('StackId') != env['STACK_ID']:
+        raise Reported('The request is not for this stack')
+    differ = sorted(k for k, v in own.items() if k in given and given[k] != v)
+    if differ:
+        raise Reported('Unexpected value for: ' + ','.join(differ))
+    stack = cl('cloudformation', own['HomeRegion']).describe_stacks(StackName=env['STACK_ID'])['Stacks'][0]
+    if 'IN_PROGRESS' not in stack['StackStatus']:
+        raise Reported('The stack has no operation in progress')
+    regions = given.get('AdditionalRegions') or []
     try:
+        threshold = float(given.get('AnomalyThreshold', 100))
+    except (TypeError, ValueError):
+        threshold = 0
+    if not isinstance(regions, list) or not 1 <= threshold <= 1000000000:
+        raise Reported('AdditionalRegions or AnomalyThreshold is not valid')
+    own.update(AdditionalRegions=[str(r) for r in regions], AnomalyThreshold=f'{threshold:.2f}'.rstrip('0').rstrip('.'),
+               BlockS3=str(given.get('BlockS3')), AiProtection=str(given.get('AiProtection')))
+    return own
+
+
+def response_url(event):
+    url = urlsplit(event.get('ResponseURL') or '')
+    if url.scheme != 'https' or not (url.hostname or '').endswith(('.amazonaws.com', '.amazonaws.com.cn')):
+        raise Reported('The response URL is not an AWS HTTPS endpoint')
+    return url
+
+
+def respond(event, context, status, data, reason=None):
+    """Sends the result to CloudFormation. The pre-signed response URL is never logged."""
+    url = response_url(event)
+    body = json.dumps({'Status': status, 'Reason': reason or 'See log stream ' + context.log_stream_name,
+                       'PhysicalResourceId': PHYS, 'StackId': event['StackId'], 'RequestId': event['RequestId'],
+                       'LogicalResourceId': event['LogicalResourceId'], 'NoEcho': False, 'Data': data})
+    conn = http.client.HTTPSConnection(url.hostname, timeout=30)
+    try:
+        conn.request('PUT', url.path + '?' + url.query, body=body,
+                     headers={'content-type': '', 'content-length': str(len(body))})
+        print('response sent:', status, 'http', conn.getresponse().status)
+    finally:
+        conn.close()
+
+
+def handler(event, context):
+    print(json.dumps({'RequestType': event.get('RequestType'), 'Properties': sorted(event.get('ResourceProperties') or {})}))
+    try:
+        p = trusted(event, context)
         if event['RequestType'] == 'Delete':
-            cleanup(event['ResourceProperties'])
+            cleanup(p)
             data = {}
         else:
-            data = ensure(event['ResourceProperties'])
+            data = ensure(p)
             print(json.dumps(data))
-        cfnresponse.send(event, context, cfnresponse.SUCCESS, data, PHYS)
+        respond(event, context, 'SUCCESS', data)
     except Exception as e:
-        traceback.print_exc()
-        cfnresponse.send(event, context, cfnresponse.FAILED, {}, PHYS, reason=str(e)[:400])
+        traceback.print_exc()  # the full detail stays in the function's log group
+        reason = str(e) if isinstance(e, Reported) else type(e).__name__ + ': ' + code(e)
+        respond(event, context, 'FAILED', {}, (reason + ' - see log stream ' + context.log_stream_name)[:400])

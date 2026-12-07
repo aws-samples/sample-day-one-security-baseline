@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Day-1 security baseline for a single AWS account, v1.3 - turns on the eight default-on security settings in one deployment
+Description: Day-1 security baseline for a single AWS account, v1.4 - turns on the eight default-on security settings in one deployment
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -183,6 +183,9 @@ Resources:
             Principal: {Service: events.amazonaws.com}
             Action: [kms:GenerateDataKey, kms:Decrypt]
             Resource: '*'
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
           - Sid: CostAnomalyDetectionPublishToAlertTopic
             Effect: Allow
             Principal: {Service: costalerts.amazonaws.com}
@@ -607,6 +610,14 @@ Resources:
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:ce::${AWS::AccountId}:anomalymonitor/*'
                   - !Sub 'arn:${AWS::Partition}:ce::${AWS::AccountId}:anomalysubscription/*'
+              - Sid: OwnStackStatus
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Ref AWS::StackId
+              - Sid: FunctionEnvironment
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !GetAtt BaselineKey.Arn
               - Sid: FunctionLog
                 Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
@@ -651,6 +662,14 @@ Resources:
       Role: !GetAtt BaselineFunctionRole.Arn
       Timeout: 900
       MemorySize: 256
+      KmsKeyArn: !GetAtt BaselineKey.Arn
+      Environment:
+        Variables:
+          STACK_ID: !Ref AWS::StackId
+          TOPIC_ARN: !Ref AlertTopic
+          LOG_BUCKET: !Ref LogBucket
+          DHMC_ROLE: !Ref SessionManagerRole
+          FORWARD_ROLE_ARN: !GetAtt ForwardRole.Arn
       Code:
         ZipFile: |
 __CODE__
