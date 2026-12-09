@@ -75,7 +75,7 @@ ebs-encryption: ok=24; imdsv2: ok=24; forward-findings: ok=23; s3-block-public: 
 bash verify-baseline.sh ap-southeast-1      # 参数为主区域
 ```
 
-脚本只读取配置。每项检查输出 `[PASS]`、`[TODO]` 或 `[REVIEW]`；退出码为 `[TODO]` 的项数。脚本输出为英文。
+脚本只读取配置。每项检查输出 `[PASS]`、`[TODO]` 或 `[REVIEW]`；退出码为 `[TODO]` 的项数。某项检查的 AWS CLI 调用失败时（例如缺少权限），该项输出 `[TODO]` 并列出未能检查的区域或调用，不会计为通过。脚本输出为英文。
 
 ## 参数
 
@@ -253,20 +253,26 @@ aws iam delete-service-linked-role --role-name AWSServiceRoleForConfig
 
 模板 1.2 版将参数 `BedrockAttachUsers` 替换为 `BedrockAttachGroups`，于 2026-11-22 在相同环境中部署，参数为 `CreateCloudTrail=false`、`EnableGuardDutyAiProtection=true`、一个允许的 IP 段和一个 IAM 用户组：创建、两次更新（移除用户组；重新加入用户组并增加第二个 IP 段）、删除。已检查：创建后策略已附加到用户组，两次更新分别解除和重新附加，删除堆栈时解除；GuardDuty AI Protection 在 18 个区域由关闭变为开启，另 6 个区域原已开启；未创建跟踪；验证脚本报告第 2–5、7、8 项通过。
 
-模板 1.3 版（即当前版本）为日志存储桶开启服务器访问日志（新增第二个存储桶，输出 `AccessLogBucketName`），`AWSManagedRulesKnownBadInputsRuleSet` 在两种模式下均拦截，删除堆栈时两个存储桶的存储桶策略一并保留。该版本于 2026-11-23 在相同环境中部署，参数为 `CreateCloudTrail=false`：创建、一次更新（`WafMode=Block` 并开启 PHP 规则组）、删除。已检查：日志存储桶的访问日志指向访问日志存储桶，首批访问日志对象在首次请求约 40 分钟后到达，以 SSE-S3 加密；`Count` 模式下已知恶意输入规则组为拦截、其余规则为计数，`Block` 模式下全部规则为拦截（依据 Web ACL 的配置读取结果，未发送恶意请求验证）；删除堆栈后两个存储桶及其存储桶策略仍然存在，访问日志配置仍然有效。
+模板 1.3 版为日志存储桶开启服务器访问日志（新增第二个存储桶，输出 `AccessLogBucketName`），`AWSManagedRulesKnownBadInputsRuleSet` 在两种模式下均拦截，删除堆栈时两个存储桶的存储桶策略一并保留。该版本于 2026-11-23 在相同环境中部署，参数为 `CreateCloudTrail=false`：创建、一次更新（`WafMode=Block` 并开启 PHP 规则组）、删除。已检查：日志存储桶的访问日志指向访问日志存储桶，首批访问日志对象在首次请求约 40 分钟后到达，以 SSE-S3 加密；`Count` 模式下已知恶意输入规则组为拦截、其余规则为计数，`Block` 模式下全部规则为拦截（依据 Web ACL 的配置读取结果，未发送恶意请求验证）；删除堆栈后两个存储桶及其存储桶策略仍然存在，访问日志配置仍然有效。
+
+模板 1.4 版（即当前版本）调整了函数处理请求的方式。函数所操作的资源名称（告警主题、日志存储桶、角色、账号、主区域）改为取自函数自身的配置，不再取自请求；只有请求携带函数所属堆栈的 ID、且该堆栈正在执行操作时，函数才会执行。函数自行向 CloudFormation 返回结果，不记录响应 URL；失败原因只包含错误类型与错误代码，完整错误信息保留在函数日志中。密钥策略中 EventBridge 的语句增加 `aws:SourceAccount` 条件，函数的环境变量以该 KMS 密钥加密，核查脚本在无法读取配置时不再将该项计为通过。该版本于 2026-12-08 在测试账号中部署，主区域为 `us-west-2`，参数为 `CreateCloudTrail=false`：创建、一次更新（`AdditionalRegions`、`AnomalyThresholdUSD`、`WafMode=Block`）、一次因区域不存在而失败并回滚的更新、删除。已检查：函数日志中不含响应 URL；直接发给函数的请求在堆栈没有操作进行时、指定其他主题时、携带其他堆栈 ID 时均被拒绝，未产生任何变更；主区域与另一区域的示例发现均经加密主题送达告警；失败的更新在堆栈事件中显示了失败原因；删除堆栈时移除了转发规则、重置了服务设置并移除了告警订阅。
 
 ## 安全
 
 安全由 AWS 与客户共同负责，见 [AWS 责任共担模型](https://aws.amazon.com/compliance/shared-responsibility-model/)。本示例只在一个账号内开启一组起步的控制措施；查看并处置发现与告警、访问管理以及工作负载自身的安全仍由您负责。
 
-- Lambda 函数没有网络监听端口，只在堆栈操作时由 CloudFormation 调用。其角色只有一份内联策略，列出明确的操作，不附加 AWS 托管策略。`Resource: "*"` 只用于不支持资源级权限的账号级设置与服务开启类操作，以及四个只读的列表调用（`config:DescribeConfigurationRecorders`、`config:DescribeConfigurationRecorderStatus`、`ce:GetAnomalyMonitors`、`ce:GetAnomalySubscriptions`）。其余操作均限定了资源：本账号的 GuardDuty 检测器、Security Hub 的 hub、AWS Config 记录器、唯一的一项 Systems Manager 服务设置、Cost Anomaly Detection 的监控与订阅、转发规则名称、`aws-service-role/` 路径下四个指定服务的服务关联角色创建、`iam:PassRole` 的三个角色 ARN，以及函数自己的日志组。
+- Lambda 函数没有网络监听端口，只在堆栈操作时由 CloudFormation 调用。函数不采用请求中的资源名称：告警主题、日志存储桶、角色名称、账号与主区域取自函数自身的配置；请求必须携带函数所属堆栈的 ID，且该堆栈必须正在执行操作（对自身堆栈调用 `cloudformation:DescribeStacks`）。取值不一致的请求在做出任何变更之前即被拒绝。因此，有权直接调用该函数的身份至多只能重复堆栈本身已执行的操作，且仅限堆栈操作期间。其角色只有一份内联策略，列出明确的操作，不附加 AWS 托管策略。`Resource: "*"` 只用于不支持资源级权限的账号级设置与服务开启类操作，以及四个只读的列表调用（`config:DescribeConfigurationRecorders`、`config:DescribeConfigurationRecorderStatus`、`ce:GetAnomalyMonitors`、`ce:GetAnomalySubscriptions`）。其余操作均限定了资源：本账号的 GuardDuty 检测器、Security Hub 的 hub、AWS Config 记录器、唯一的一项 Systems Manager 服务设置、Cost Anomaly Detection 的监控与订阅、转发规则名称、函数所属的堆栈（`cloudformation:DescribeStacks`）、用于函数环境变量的 KMS 密钥 `kms:Decrypt`、`aws-service-role/` 路径下四个指定服务的服务关联角色创建、`iam:PassRole` 的三个角色 ARN，以及函数自己的日志组。
 - 三个角色的信任策略只允许各自的服务主体（`lambda.amazonaws.com`、`events.amazonaws.com`、`ssm.amazonaws.com`），并带有 `aws:SourceAccount` 条件。
-- KMS 密钥开启自动轮换。密钥策略允许：账号通过 IAM 管理该密钥；CloudTrail 只为本堆栈的跟踪使用（`aws:SourceArn` 加 CloudTrail 加密上下文）；Cost Anomaly Detection 只在代表本账号时使用（`aws:SourceAccount`）；CloudWatch Logs 只用于名称以堆栈名开头的日志组。EventBridge 的语句不带条件：EventBridge 文档给出的加密主题密钥策略语句不带条件，模板与其一致。
+- KMS 密钥开启自动轮换。密钥策略允许：账号通过 IAM 管理该密钥；CloudTrail 只为本堆栈的跟踪使用（`aws:SourceArn` 加 CloudTrail 加密上下文）；Cost Anomaly Detection 只在代表本账号时使用（`aws:SourceAccount`）；CloudWatch Logs 只用于名称以堆栈名开头的日志组。EventBridge 只在代表本账号时使用（`aws:SourceAccount`）。
 - 日志存储桶阻止公开访问、强制 TLS、启用版本控制与加密。存储桶策略只向两个服务授予写入权限：本堆栈的跟踪所属的 CloudTrail（`aws:SourceArn`）与同一账号的 AWS Config（`aws:SourceAccount`）。策略没有对其他写入方的显式拒绝：账号内的 IAM 身份如果自身策略允许对该存储桶执行 `s3:PutObject` 或 `s3:DeleteObject`，仍然可以写入或删除对象，请在 IAM 策略中限制这些权限。版本控制会保留对象的早期版本，CloudTrail 日志文件校验可以发现日志文件被修改或删除。其中的 CloudTrail 日志文件以该 KMS 密钥加密。删除堆栈时，存储桶及其存储桶策略一并保留，强制 TLS 的规则继续生效。
 - 日志存储桶已开启服务器访问日志。访问日志写入第二个存储桶，该存储桶具有相同的保护（阻止公开访问、强制 TLS、启用版本控制、SSE-S3 加密，删除堆栈时连同存储桶策略一并保留），只接受代表本账号的 Amazon S3 日志服务写入（`aws:SourceAccount`）。该存储桶是日志链的末端，自身不再开启访问日志。
 - Web ACL 中的 `AWSManagedRulesKnownBadInputsRuleSet` 始终拦截，其余规则由 `WafMode` 决定。
 - 告警主题以该 KMS 密钥加密，只接受同一账号的 EventBridge 与 Cost Anomaly Detection 发布的消息。告警邮件包含发现类型、严重级别、账号 ID、区域、时间、标题和发现 ID。
-- 函数的日志组以该 KMS 密钥加密，日志保留 90 天。函数记录请求类型、资源属性的名称、执行结果摘要和错误信息。
+- 函数的日志组以该 KMS 密钥加密，日志保留 90 天。函数记录请求类型、资源属性的名称、执行结果摘要和错误信息，不记录响应 URL。堆栈事件中显示的失败原因只包含错误类型与错误代码。函数的环境变量只包含资源名称，不包含机密信息，并以该 KMS 密钥加密。
+- 函数的角色可以关闭它所开启的服务：删除堆栈时需要撤销转发规则、服务设置与告警订阅。函数只在堆栈操作期间运行；请在 IAM 策略中限制对该函数的 `lambda:InvokeFunction` 以及对该角色的 `iam:PassRole`。
+- 已存在的 AWS Config 记录器保持不变，包括其记录范围；模板不检查其设置。核查脚本会报告记录器未开启的区域。
+- 默认主机管理配置使实例可以通过 Session Manager 访问，但不开启会话日志。需要留存会话记录时，请在 Session Manager 首选项中配置会话日志。
+- 日志存储桶未启用 S3 对象锁定。版本控制会保留早期版本，但拥有 `s3:DeleteObjectVersion` 权限的身份可以删除这些版本。需要一次写入、不可修改的存储时，请启用对象锁定，或将日志复制到独立的日志归档账号。
 - 仓库中不包含凭证、账号 ID 或端点。
 
 安全问题的报告方式见 [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications)。
